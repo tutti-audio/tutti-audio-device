@@ -59,6 +59,9 @@
 //! **To line something up with what is heard**, such as a cursor on screen or a change of
 //! tempo, use [`Status::instant_of`], [`Status::frame_at`] and [`Status::earliest_frame`].
 //!
+//! **To run without a sound card**, open a [`SilentDevice`]. For the tests of your program there is
+//! `TestDevice`, behind the `test-device` feature.
+//!
 //! **To support another kind of device**, implement [`OutputDevice`] or [`InputDevice`], and
 //! [`Stream`]. The device calls [`OutputCallback::render`] or [`InputCallback::capture`], and tells
 //! a [`Reporter`] what goes wrong.
@@ -73,6 +76,7 @@
 //! # Platforms
 //!
 //! The crate needs `std` and a target with native 64-bit atomics.
+#![cfg_attr(docsrs, feature(doc_cfg))]
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_has_atomic = "64"))]
@@ -93,8 +97,11 @@ mod input;
 mod output;
 mod resampler;
 mod routing;
+mod silent;
 mod stall;
 mod status;
+#[cfg(feature = "test-device")]
+mod test_device;
 
 pub use device::{InputDevice, OutputDevice, Stream, StreamConfig};
 pub use error::{DeviceError, DeviceErrorKind, OpenError, OpenErrorKind, StopError};
@@ -103,8 +110,12 @@ pub use id::DeviceId;
 pub use input::{Input, InputCallback, InputTime};
 pub use output::{Output, OutputCallback, OutputTime};
 pub use routing::Routing;
+pub use silent::SilentDevice;
 pub use stall::StallTimer;
 pub use status::{InputStatus, Status};
+#[cfg(feature = "test-device")]
+#[cfg_attr(docsrs, doc(cfg(feature = "test-device")))]
+pub use test_device::TestDevice;
 
 /// Runs the examples of the README as documentation tests.
 #[cfg(doctest)]

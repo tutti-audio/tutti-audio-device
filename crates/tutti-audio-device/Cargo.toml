@@ -17,6 +17,8 @@ workspace = true
 [features]
 # `Serialize` and `Deserialize` of `DeviceId`, to save it with the settings of an app.
 serde = ["dep:serde"]
+# `TestDevice`, a device for the tests of programs and backends.
+test-device = []
 
 [dependencies]
 # `Renderer`, `NodeKey` and the units in its signatures.
@@ -50,5 +52,10 @@ serde = { version = "1.0.200", optional = true, features = ["derive"] }
 # The text that a `DeviceId` is saved as.
 serde_json = "1.0.100"
 
+[[test]]
+name = "test_device"
+required-features = ["test-device"]
+
 [package.metadata.docs.rs]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
