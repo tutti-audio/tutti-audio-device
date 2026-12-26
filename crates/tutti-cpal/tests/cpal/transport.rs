@@ -7,7 +7,7 @@ use crate::fake::Fake;
 use player::Player;
 use std::time::Duration;
 use tutti_cpal::tutti_audio_device::StreamConfig;
-use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelCount, SampleFormat};
+use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelMap, SampleFormat};
 use tutti_cpal::tutti_audio_device::tutti_graph::SampleRate;
 use tutti_timeline::{At, Command, LoopRegion, StopMode};
 use tutti_units::{Beat, Frame};
@@ -28,7 +28,7 @@ impl Rig {
         let fake = Fake::new();
         fake.set_buffer_size(PERIOD as u32);
         let config = StreamConfig {
-            channels: ChannelCount::MONO,
+            channels: ChannelMap::MONO,
             sample_rate: SampleRate::HZ_48000,
             format: SampleFormat::F32,
             buffer_size: None,

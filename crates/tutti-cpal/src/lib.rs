@@ -37,11 +37,9 @@
 //!     graph.connect(Wire::audio(Port::new(oscillator, sine_out), output_port))?;
 //!     graph.commit()?;
 //!
-//!     // Play that one channel on the first two device channels: left and right.
-//!     let mut routing = Routing::new();
-//!     for channel in 0..u16::from(config.channels).min(2) {
-//!         routing = routing.connect(speaker, 0, channel);
-//!     }
+//!     // Play that one channel on the left and the right speaker of the device.
+//!     let routing = Routing::by_speaker(speaker, ChannelMap::MONO, config.channels);
+//!     let routing = routing.ok_or("no speakers")?;
 //!     // Declared after `graph`, so it is dropped before it.
 //!     let output = Output::open(&device, config, routing, parts.renderer)?;
 //!     output.play()?;
@@ -54,6 +52,31 @@
 //!
 //! This crate has the devices, and [`tutti_audio_device`] has what is done with them: playing,
 //! recording, and finding out that a device is gone. Its page says which type to use for what.
+//!
+//! # Which speaker is which channel
+//!
+//! cpal does not say it, so [`StreamConfig::channels`](tutti_audio_device::StreamConfig::channels)
+//! is the usual order of the audio system. One and two channels are mono and stereo everywhere.
+//!
+//! | Audio system | 4 channels | 6 channels | 8 channels |
+//! |---|---|---|---|
+//! | ALSA | front, back | front, back, centre, low | front, back, centre, low, sides |
+//! | WASAPI, PulseAudio | front, back | front, centre, low, back | front, centre, low, back, sides |
+//! | WebAudio | front, back | front, centre, low, sides | numbered |
+//! | others | numbered | numbered | numbered |
+//!
+//! PulseAudio also has:
+//!
+//! | Channels | Speakers |
+//! |---|---|
+//! | 3 | front, centre |
+//! | 5 | front, centre, back |
+//! | 7 | front, centre, low, back, back centre |
+//! | 10 | the 8 above, front top |
+//! | 12 | the 10 above, back top |
+//!
+//! All other counts are numbered. Speakers that the user has set up in another order are not
+//! recognized, and neither is an audio interface whose outputs are no speakers.
 //!
 //! # Examples in the repository
 //!
@@ -89,8 +112,9 @@
 mod device;
 mod error;
 mod format;
+mod speakers;
 
-pub use device::{Device, stream_config};
+pub use device::Device;
 
 /// Runs the examples of the README as documentation tests.
 #[cfg(doctest)]

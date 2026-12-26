@@ -141,10 +141,10 @@ impl<F: Float> Input<F> {
         } else {
             channels
                 .iter()
-                .find(|&&channel| usize::from(channel) >= config.channels.count())
+                .find(|&&channel| usize::from(channel) >= config.channels.channels().count())
                 .map(|&channel| OpenErrorKind::Channel {
                     channel,
-                    channels: config.channels,
+                    channels: config.channels.channels(),
                 })
         };
         if let Some(kind) = refusal {
@@ -169,7 +169,7 @@ impl<F: Float> Input<F> {
         let capture = Capture {
             writer,
             channels: channels.to_vec(),
-            width: config.channels.count(),
+            width: config.channels.channels().count(),
             chunk: vec![F::SILENCE; CHUNK * inlet],
             tally,
             guard: Guard::new(),

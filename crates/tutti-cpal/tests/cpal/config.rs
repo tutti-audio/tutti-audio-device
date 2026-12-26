@@ -36,7 +36,7 @@ fn chosen(fake: &Fake, sample_rate: Option<SampleRate>) -> (usize, f64, SampleFo
         format,
         ..
     } = output;
-    (channels.count(), sample_rate.get(), format)
+    (channels.channels().count(), sample_rate.get(), format)
 }
 
 #[test]
@@ -99,6 +99,40 @@ fn a_format_without_a_conversion_is_not_chosen() {
 }
 
 #[test]
+fn without_a_conversion_for_its_default_a_device_plays_at_a_usual_rate() {
+    let rate_of = |min, max| {
+        let fake = Fake::new();
+        let supported = vec![range(2, min, max, CpalFormat::F32)];
+        fake.support(default(2, 48_000, CpalFormat::DsdU8), supported);
+        chosen(&fake, None).1
+    };
+    assert_eq!(rate_of(8_000, 192_000), 48_000.0);
+    assert_eq!(rate_of(8_000, 44_100), 44_100.0);
+    // None of the usual ones, so the highest.
+    assert_eq!(rate_of(8_000, 32_000), 32_000.0);
+}
+
+#[test]
+fn the_wanted_rate_matters_more_than_the_format_of_the_default() {
+    let fake = Fake::new();
+    let default = default(2, 44_100, CpalFormat::F32);
+    let mut supported = vec![
+        range(2, 44_100, 44_100, CpalFormat::F32),
+        range(2, 48_000, 48_000, CpalFormat::U8),
+    ];
+    fake.support(default, supported.clone());
+    let wanted = Some(SampleRate::HZ_48000);
+    assert_eq!(chosen(&fake, wanted), (2, 48_000.0, SampleFormat::U8));
+    // Among the formats at that rate, the one that loses the least and can be converted.
+    supported.extend(
+        [CpalFormat::I32, CpalFormat::I16, CpalFormat::DsdU8]
+            .map(|format| range(2, 48_000, 48_000, format)),
+    );
+    fake.support(default, supported);
+    assert_eq!(chosen(&fake, wanted), (2, 48_000.0, SampleFormat::I32));
+}
+
+#[test]
 fn a_device_that_is_gone_has_no_configuration() {
     let error = Fake::new().device().output_config(None).unwrap_err();
     assert_eq!(error.kind(), DeviceErrorKind::NotAvailable);
@@ -158,11 +192,16 @@ fn a_rate_with_fewer_channels_is_not_chosen() {
 
 #[test]
 fn a_configuration_of_cpal_can_be_opened() {
-    let config = tutti_cpal::stream_config(&default(8, 96_000, CpalFormat::I32)).unwrap();
-    assert_eq!(config.channels.count(), 8);
+    let device = Fake::new().device();
+    let config = device
+        .stream_config(&default(8, 96_000, CpalFormat::I32))
+        .unwrap();
+    // The fake is of no audio system, so nothing says which speakers it has.
+    let eight = ChannelMap::Discrete(ChannelCount::from_count(8));
+    assert_eq!(config.channels, eight);
     assert_eq!(config.sample_rate.get(), 96_000.0);
     assert_eq!(config.format, SampleFormat::I32);
-    let unknown = tutti_cpal::stream_config(&default(2, 48_000, CpalFormat::DsdU8));
+    let unknown = device.stream_config(&default(2, 48_000, CpalFormat::DsdU8));
     assert_eq!(
         unknown.unwrap_err().kind(),
         DeviceErrorKind::UnsupportedConfig

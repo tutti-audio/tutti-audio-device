@@ -49,7 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         let mut routing = Routing::new();
-        for channel in 0..u16::from(config.channels).min(2) {
+        for channel in 0..u16::from(config.channels.channels()).min(2) {
             routing = routing.connect(SPEAKER, 0, channel);
         }
         let output = match Output::open_resampled(&device, config, routing, renderer) {

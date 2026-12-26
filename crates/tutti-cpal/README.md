@@ -59,11 +59,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     graph.connect(Wire::audio(Port::new(oscillator, sine_out), output_port))?;
     graph.commit()?;
 
-    // Play that one channel on the first two device channels: left and right.
-    let mut routing = Routing::new();
-    for channel in 0..u16::from(config.channels).min(2) {
-        routing = routing.connect(speaker, 0, channel);
-    }
+    // Play that one channel on the left and the right speaker of the device.
+    let routing = Routing::by_speaker(speaker, ChannelMap::MONO, config.channels);
+    let routing = routing.ok_or("no speakers")?;
     // Declared after `graph`, so it is dropped before it.
     let output = Output::open(&device, config, routing, parts.renderer)?;
     output.play()?;
