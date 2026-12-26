@@ -2,8 +2,8 @@
 //!
 //! The input goes into a following inlet and from there into a tap, which stamps what it copies
 //! with the graph's output frame. The player answers output frame `f` when it is heard, so the
-//! take starts with the input frame captured at that instant, and the inlet says at which output
-//! frame it played which input frame.
+//! take starts with what was captured at that instant, and `InputStatus::graph_frame_at` says at
+//! which output frame the inlet played it.
 //!
 //! What is left of the placement is what the devices state: the take is off by what the
 //! output's playback time and the input's capture time are off by, and nothing here can tell.
@@ -230,12 +230,9 @@ impl<W: Write + Seek> Recorder<W> {
     fn find_take_start(&self) -> Option<u64> {
         let punch = Frame::new(self.punches.start);
         let heard = self.output.status().heard_at(punch)?;
-        let input = self.input.status();
-        let captured = input.inlet_frame(input.frame_at(heard)?)?;
-        // The inlet's newest pair, carried to that input frame.
         let position = self.inlet.positions().latest()?;
-        let ahead = (captured as f64 - position.input.get()) / position.ratio.get();
-        Some((position.output.get() as f64 + ahead).round() as u64)
+        let recorded = self.input.status().graph_frame_at(heard, position)?;
+        Some(recorded.get())
     }
 
     /// Writes what of `samples`, stamped from `start` on, belongs to the take.

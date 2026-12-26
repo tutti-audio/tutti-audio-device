@@ -10,8 +10,8 @@ use crate::{
 };
 use core::fmt;
 use std::sync::{Arc, Mutex};
-use tutti_graph::{Float, Seconds};
-use tutti_nodes_inlet::InletWriter;
+use tutti_graph::{Float, Frame, Seconds};
+use tutti_nodes_inlet::{InletPositions, InletWriter};
 use web_time::Instant;
 
 /// A microphone or line input of a graph, which stays while devices come and go.
@@ -53,6 +53,7 @@ use web_time::Instant;
 /// ```
 pub struct InputConnection<F: Float> {
     connection: DeviceConnection<Input<F>>,
+    positions: InletPositions,
 }
 
 impl<F: Float + rubato::Sample> InputConnection<F> {
@@ -80,6 +81,7 @@ impl<F: Float + rubato::Sample> InputConnection<F> {
             find_devices().into_iter().map(to_found_device).collect()
         };
         Self {
+            positions: writer.positions(),
             connection: DeviceConnection::new(writer, config, Box::new(find_devices)),
         }
     }
@@ -113,7 +115,10 @@ impl<F: Float> InputConnection<F> {
     where
         F: 'static,
     {
-        InputClock(Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadInput>)
+        InputClock {
+            stream: Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadInput>,
+            positions: self.positions.clone(),
+        }
     }
 
     /// Changes the configuration, and opens the device again with it if it has to, at the calls of
@@ -245,7 +250,10 @@ impl<F: Float> ReadInput for Mutex<SharedStream<Input<F>>> {
 /// It comes from [`InputConnection::clock`]. All clones are one clock. A clock can be read on any
 /// thread but the audio thread, and does not keep the device open.
 #[derive(Clone)]
-pub struct InputClock(Arc<dyn ReadInput>);
+pub struct InputClock {
+    stream: Arc<dyn ReadInput>,
+    positions: InletPositions,
+}
 
 impl InputClock {
     /// Returns the counts and timings of the device that is open, or `None` if none is.
@@ -254,7 +262,49 @@ impl InputClock {
     /// that the inlet has for one, which goes on.
     #[must_use]
     pub fn status(&self) -> Option<InputStatus> {
-        self.0.status()
+        self.stream.status()
+    }
+
+    /// Returns the frame of the graph at which the inlet plays what was recorded at `at`.
+    ///
+    /// A recording comes into the graph late: the device takes time to bring it, and it waits in
+    /// the inlet. A tap behind the inlet stamps it with this frame, so this is where to find it.
+    ///
+    /// The answer is worked out from what the inlet played last, so ask while it is recent. It is
+    /// as exact as the times that the devices report, which
+    /// [`ConnectionConfig::latency_offset`](crate::ConnectionConfig::latency_offset) can correct.
+    /// For a moment that the inlet has not played yet it is a guess.
+    ///
+    /// If the inlet ran out of sound between the moment and what it played last, the answer is
+    /// wrong by the length of that gap. The losses of the inlet count such gaps. A
+    /// [`FollowingInlet`](tutti_nodes_inlet::FollowingInlet) also skips old sound when it starts,
+    /// and the answer for skipped sound is a frame at which it was silent.
+    ///
+    /// Returns `None`:
+    ///
+    /// - until the device has brought the moment, and if it does not say when it recorded,
+    /// - until the inlet has played something from the device that is open,
+    /// - for a moment before that device was opened, and if none is open,
+    /// - for a moment before frames were dropped. See [`InputStatus::inlet_frame`].
+    ///
+    /// # Examples
+    ///
+    /// A singer hears frame `start` of the song. This is the frame at which a tap has what was sung
+    /// at that moment:
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::tutti_graph::Frame;
+    /// use tutti_audio_device::{InputClock, OutputClock};
+    ///
+    /// fn recorded_with(output: &OutputClock, input: &InputClock, start: Frame) -> Option<Frame> {
+    ///     input.graph_frame_at(output.heard_at(start)?)
+    /// }
+    /// ```
+    ///
+    /// The distance from `start` to that frame is how far the recording has to move back.
+    #[must_use]
+    pub fn graph_frame_at(&self, at: Instant) -> Option<Frame> {
+        self.status()?.graph_frame_at(at, self.positions.latest()?)
     }
 }
 
