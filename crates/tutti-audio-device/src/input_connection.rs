@@ -273,21 +273,30 @@ impl InputClock {
     /// The answer is worked out from what the inlet played last, so ask while it is recent. It is
     /// as exact as the times that the devices report, which
     /// [`ConnectionConfig::latency_offset`](crate::ConnectionConfig::latency_offset) can correct.
+    /// For a moment that the inlet has not played yet it is a guess.
     ///
-    /// Returns `None` until the moment is recorded, and if the inlet has not played yet or no
-    /// device is open. It also returns `None` if frames were dropped since, because the place is
-    /// then not known. See [`InputStatus::inlet_frame`].
+    /// If the inlet ran out of sound between the moment and what it played last, the answer is
+    /// wrong by the length of that gap. The losses of the inlet count such gaps. A
+    /// [`FollowingInlet`](tutti_nodes_inlet::FollowingInlet) also skips old sound when it starts,
+    /// and the answer for skipped sound is a frame at which it was silent.
+    ///
+    /// Returns `None`:
+    ///
+    /// - until the device has brought the moment, and if it does not say when it recorded,
+    /// - until the inlet has played something from the device that is open,
+    /// - for a moment before that device was opened, and if none is open,
+    /// - for a moment before frames were dropped. See [`InputStatus::inlet_frame`].
     ///
     /// # Examples
     ///
-    /// A singer hears frame `start` of the song and sings to it. This is the frame at which a tap
-    /// has the first note:
+    /// A singer hears frame `start` of the song. This is the frame at which a tap has what was sung
+    /// at that moment:
     ///
     /// ```no_run
     /// use tutti_audio_device::tutti_graph::Frame;
     /// use tutti_audio_device::{InputClock, OutputClock};
     ///
-    /// fn first_note(output: &OutputClock, input: &InputClock, start: Frame) -> Option<Frame> {
+    /// fn recorded_with(output: &OutputClock, input: &InputClock, start: Frame) -> Option<Frame> {
     ///     input.graph_frame_at(output.heard_at(start)?)
     /// }
     /// ```

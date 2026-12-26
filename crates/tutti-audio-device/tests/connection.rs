@@ -1300,6 +1300,28 @@ fn a_clock_finds_a_click_from_the_next_device() {
 }
 
 #[test]
+fn a_clock_waits_until_the_next_device_is_played() {
+    let first = device("first").with_channels(ChannelMap::MONO);
+    let second = device("second").with_channels(ChannelMap::MONO);
+    let mut monitor = Monitor::new(&[&first, &second]);
+    let clock = monitor.input.clock();
+    first.record(&[0.5; 700]);
+    monitor.play(700);
+    assert_found_at(&clock, ms(10), 220);
+    first.unplug();
+    monitor.poll();
+    // Silence of a length that only the graph knows.
+    monitor.play(48_000);
+    second.record(&click(520, 1_000));
+    let ago = ms(10);
+    assert_eq!(clock.graph_frame_at(Instant::now() - ago), None);
+
+    monitor.play(1_000);
+    assert_eq!(monitor.loudest_frame(700), 48_700 + 520);
+    assert_found_at(&clock, ago, 48_700 + 520);
+}
+
+#[test]
 fn a_clock_does_not_guess_where_a_recording_is_after_frames_were_dropped() {
     let microphone = device("microphone").with_channels(ChannelMap::MONO);
     let mut monitor = Monitor::new(&[&microphone]);

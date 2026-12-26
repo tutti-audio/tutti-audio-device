@@ -349,6 +349,11 @@ impl InputStatus {
     #[must_use]
     pub fn graph_frame_at(&self, at: Instant, position: InletPosition) -> Option<Frame> {
         let recorded = self.inlet_frame(self.frame_at(at)?)?;
+        // What the inlet played last came before this stream, and it was silent since for a time
+        // that nobody knows.
+        if position.input.get() < self.accepted_before as f64 {
+            return None;
+        }
         let input_distance = recorded as f64 - position.input.get();
         let frame = position.output.get() as f64 + input_distance / position.ratio.get();
         (frame >= 0.0).then(|| Frame::new(frame.round() as u64))
