@@ -137,10 +137,10 @@ fn a_callback_can_use_the_device() {
     let device = TestDevice::new("Speakers");
     let config = device.output_config(None).unwrap();
     let mut parts = Graph::<f32>::builder().build().unwrap();
-    let inner = device.clone();
-    let node = Calls(Some(Box::new(move || {
-        assert_eq!(inner.render(1), None);
-        inner.unplug();
+    let same_device = device.clone();
+    let node = CallingNode(Some(Box::new(move || {
+        assert_eq!(same_device.render(1), None);
+        same_device.unplug();
     })));
     let added = parts.graph.add(NodeKey::new(1), node);
     added.map_err(|error| error.to_string()).unwrap();
@@ -173,11 +173,11 @@ fn it_records() {
 }
 
 /// A node that calls some code each time it is asked for sound.
-struct Calls(Option<Box<dyn FnMut() + Send>>);
+struct CallingNode(Option<Box<dyn FnMut() + Send>>);
 
-struct CallsProcessor(Box<dyn FnMut() + Send>);
+struct CallingProcessor(Box<dyn FnMut() + Send>);
 
-impl Node<f32> for Calls {
+impl Node<f32> for CallingNode {
     fn prepare(
         &mut self,
         _: &mut PrepareContext<'_>,
@@ -185,11 +185,11 @@ impl Node<f32> for Calls {
         let code = self.0.take().expect("it is prepared once");
         let mut declaration = Declaration::new();
         declaration.audio_output(ChannelMap::MONO);
-        Ok((declaration, Box::new(CallsProcessor(code))))
+        Ok((declaration, Box::new(CallingProcessor(code))))
     }
 }
 
-impl Processor<f32> for CallsProcessor {
+impl Processor<f32> for CallingProcessor {
     fn process(&mut self, _: &mut Io<'_, '_, f32>) {
         (self.0)();
     }

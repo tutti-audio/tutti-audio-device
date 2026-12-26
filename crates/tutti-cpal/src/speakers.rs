@@ -9,7 +9,7 @@ use tutti_buffers::Speaker::{
 use tutti_buffers::{ChannelCount, ChannelMap, SpeakerArrangement};
 
 /// The first four are those of a quad device, the first six those of a 5.1 device.
-const ALSA: [Speaker; 8] = [
+const ALSA_ORDER: [Speaker; 8] = [
     FrontLeft,
     FrontRight,
     BackLeft,
@@ -21,7 +21,7 @@ const ALSA: [Speaker; 8] = [
 ];
 
 /// The order of a wave file, which most others have too. The four at the top are PulseAudio's.
-const WAVE: [Speaker; 12] = [
+const WAVE_ORDER: [Speaker; 12] = [
     FrontLeft,
     FrontRight,
     FrontCenter,
@@ -38,20 +38,20 @@ const WAVE: [Speaker; 12] = [
 
 /// Returns the channels of a device of `host` that has `count` of them.
 pub(crate) fn channel_map(host: Option<HostId>, count: u16) -> ChannelMap {
-    named(host.map_or("", |host| host.name()), count)
+    channel_map_by_name(host.map_or("", |host| host.name()), count)
 }
 
 /// Does it by the name of the host, because each system has only its own variants of [`HostId`].
-fn named(host: &str, count: u16) -> ChannelMap {
+fn channel_map_by_name(host: &str, count: u16) -> ChannelMap {
     let channels = ChannelCount::from_count(count);
     let speakers = match (host, count) {
         (_, 1 | 2) => return ChannelMap::default_for(channels),
-        ("ALSA", 4 | 6 | 8) => &ALSA[..usize::from(count)],
+        ("ALSA", 4 | 6 | 8) => &ALSA_ORDER[..usize::from(count)],
         // cpal asks PulseAudio for this order. Windows gets the channels as the device has them,
         // which is this order unless the user has set up other speakers.
-        ("WASAPI" | "PulseAudio", 4) => &ALSA[..4],
+        ("WASAPI" | "PulseAudio", 4) => &ALSA_ORDER[..4],
         ("WASAPI" | "PulseAudio", 6 | 8) | ("PulseAudio", 3 | 10 | 12) => {
-            &WAVE[..usize::from(count)]
+            &WAVE_ORDER[..usize::from(count)]
         }
         ("PulseAudio", 5) => &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight],
         ("PulseAudio", 7) => &[
@@ -94,11 +94,11 @@ mod tests {
             FrontCenter,
             LowFrequency,
         ];
-        assert_eq!(named("ALSA", 4), speakers(QUAD));
-        assert_eq!(named("ALSA", 6), speakers(six));
+        assert_eq!(channel_map_by_name("ALSA", 4), speakers(QUAD));
+        assert_eq!(channel_map_by_name("ALSA", 6), speakers(six));
         let [a, b, c, d, e, f] = six;
         let eight = [a, b, c, d, e, f, SideLeft, SideRight];
-        assert_eq!(named("ALSA", 8), speakers(eight));
+        assert_eq!(channel_map_by_name("ALSA", 8), speakers(eight));
     }
 
     #[test]
@@ -114,9 +114,9 @@ mod tests {
         let [a, b, c, d, e, f] = six;
         let eight = [a, b, c, d, e, f, SideLeft, SideRight];
         for host in ["WASAPI", "PulseAudio"] {
-            assert_eq!(named(host, 4), speakers(QUAD));
-            assert_eq!(named(host, 6), speakers(six));
-            assert_eq!(named(host, 8), speakers(eight));
+            assert_eq!(channel_map_by_name(host, 4), speakers(QUAD));
+            assert_eq!(channel_map_by_name(host, 6), speakers(six));
+            assert_eq!(channel_map_by_name(host, 8), speakers(eight));
         }
     }
 
@@ -139,19 +139,19 @@ mod tests {
             TopBackRight,
         ];
         let [a, b, c, d, e, f, g, h, i, j, ..] = twelve;
-        let named = |count| named("PulseAudio", count);
-        assert_eq!(named(3), speakers(three));
-        assert_eq!(named(5), speakers(five));
-        assert_eq!(named(7), speakers([a, b, c, d, e, f, BackCenter]));
-        assert_eq!(named(10), speakers([a, b, c, d, e, f, g, h, i, j]));
-        assert_eq!(named(12), speakers(twelve));
+        let pulse_map = |count| channel_map_by_name("PulseAudio", count);
+        assert_eq!(pulse_map(3), speakers(three));
+        assert_eq!(pulse_map(5), speakers(five));
+        assert_eq!(pulse_map(7), speakers([a, b, c, d, e, f, BackCenter]));
+        assert_eq!(pulse_map(10), speakers([a, b, c, d, e, f, g, h, i, j]));
+        assert_eq!(pulse_map(12), speakers(twelve));
     }
 
     #[test]
     fn unusual_counts_are_numbered() {
         let is_numbered = |host, count| {
             let channels = ChannelCount::from_count(count);
-            named(host, count) == ChannelMap::Discrete(channels)
+            channel_map_by_name(host, count) == ChannelMap::Discrete(channels)
         };
         for host in ["ALSA", "WASAPI"] {
             for count in [3, 5, 7].into_iter().chain(9..=32) {
@@ -175,11 +175,14 @@ mod tests {
         ];
         for host in ["WebAudio", "AudioWorklet"] {
             assert_eq!(
-                named(host, 4),
+                channel_map_by_name(host, 4),
                 ChannelMap::default_for(ChannelCount::from(4))
             );
-            assert_eq!(named(host, 6), speakers(six));
-            assert_eq!(named(host, 8), ChannelMap::Discrete(ChannelCount::from(8)));
+            assert_eq!(channel_map_by_name(host, 6), speakers(six));
+            assert_eq!(
+                channel_map_by_name(host, 8),
+                ChannelMap::Discrete(ChannelCount::from(8))
+            );
         }
     }
 
@@ -195,11 +198,14 @@ mod tests {
             "Null",
             "",
         ] {
-            assert_eq!(named(host, 1), ChannelMap::MONO);
-            assert_eq!(named(host, 2), ChannelMap::STEREO);
+            assert_eq!(channel_map_by_name(host, 1), ChannelMap::MONO);
+            assert_eq!(channel_map_by_name(host, 2), ChannelMap::STEREO);
             for count in 3..=32 {
                 let channels = ChannelCount::from_count(count);
-                assert_eq!(named(host, count), ChannelMap::Discrete(channels));
+                assert_eq!(
+                    channel_map_by_name(host, count),
+                    ChannelMap::Discrete(channels)
+                );
             }
         }
     }

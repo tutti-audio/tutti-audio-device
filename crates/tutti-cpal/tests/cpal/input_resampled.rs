@@ -1,9 +1,9 @@
 //! A device at another rate than the inlet's records the same sound.
 
-use crate::fake::Fake;
-use crate::input::{Mic, inlet};
+use crate::fake::FakeCard;
+use crate::input::{InletGraph, build_inlet};
 use crate::resampled::sine_and_rest;
-use crate::rig::config;
+use crate::setup::stream_config;
 use std::f64::consts::TAU;
 use std::time::Duration;
 use tutti_cpal::tutti_audio_device::tutti_buffers::SampleFormat;
@@ -18,34 +18,34 @@ const RATES: [u32; 8] = [
 ];
 const PERIODS: [usize; 6] = [1, 480, 7, 1_000, 512, 64];
 
-fn at(rate: u32, channels: u16, format: SampleFormat) -> StreamConfig {
+fn config_at(rate: u32, channels: u16, format: SampleFormat) -> StreamConfig {
     StreamConfig {
         sample_rate: SampleRate::new(f64::from(rate)).unwrap(),
         format,
-        ..config(channels)
+        ..stream_config(channels)
     }
 }
 
 fn open(
-    fake: &Fake,
+    card: &FakeCard,
     config: StreamConfig,
     channels: &[u16],
     writer: InletWriter<f32>,
 ) -> Input<f32> {
-    let input = Input::open_resampled(&fake.device(), config, channels, writer).unwrap();
+    let input = Input::open_resampled(&card.to_device(), config, channels, writer).unwrap();
     input.play().unwrap();
     input
 }
 
-fn mono(rate: u32) -> (Mic, Fake, Input<f32>) {
-    let (mic, writer) = inlet(ChannelMap::MONO, 16_384);
-    let fake = Fake::new();
-    let input = open(&fake, at(rate, 1, SampleFormat::F32), &[0], writer);
-    (mic, fake, input)
+fn open_mono(rate: u32) -> (InletGraph, FakeCard, Input<f32>) {
+    let (inlet_graph, writer) = build_inlet(ChannelMap::MONO, 16_384);
+    let card = FakeCard::new();
+    let input = open(&card, config_at(rate, 1, SampleFormat::F32), &[0], writer);
+    (inlet_graph, card, input)
 }
 
 /// The time of `frames` frames at `rate`.
-fn lasting(frames: usize, rate: u32) -> Duration {
+fn duration_of(frames: usize, rate: u32) -> Duration {
     Duration::from_secs_f64(frames as f64 / f64::from(rate))
 }
 
@@ -53,17 +53,17 @@ fn lasting(frames: usize, rate: u32) -> Duration {
 #[test]
 fn each_frame_is_the_sound_of_its_time() {
     for rate in RATES {
-        let (mut mic, fake, input) = mono(rate);
+        let (mut inlet_graph, card, input) = open_mono(rate);
         // The sound rises by one in a second.
         let sound = |frame: usize| (frame as f64 / f64::from(rate)) as f32;
         let mut frames = 0;
         for period in PERIODS.into_iter().cycle().take(60) {
             let buffer: Vec<f32> = (frames..frames + period).map(sound).collect();
-            let recorded = Duration::from_secs(1) + lasting(frames, rate);
+            let recorded = Duration::from_secs(1) + duration_of(frames, rate);
             let called = recorded + Duration::from_millis(30);
             let first = input.status().frames as usize;
-            fake.input(&buffer, called, recorded);
-            fake.set_now(called);
+            card.call_input(&buffer, called, recorded);
+            card.set_now(called);
             frames += period;
             let before = Instant::now();
             let status = input.status();
@@ -78,7 +78,7 @@ fn each_frame_is_the_sound_of_its_time() {
             if count == 0 {
                 continue;
             }
-            let heard = mic.render(count).remove(0);
+            let heard = inlet_graph.render(count).remove(0);
             // When the first of them was recorded, after the filter has begun.
             let start = (called - latency).as_secs_f64() - 1.0;
             if start < 300.0 / f64::from(rate.min(48_000)) {
@@ -102,16 +102,16 @@ fn each_frame_is_the_sound_of_its_time() {
 #[test]
 fn a_second_of_the_device_is_a_second_of_the_inlet() {
     for rate in RATES {
-        let (mut mic, fake, input) = mono(rate);
+        let (mut inlet_graph, card, input) = open_mono(rate);
         let mut left = rate as usize;
         for period in PERIODS.into_iter().cycle() {
             let period = period.min(left);
-            fake.input(&vec![0.0_f32; period], Duration::ZERO, Duration::ZERO);
+            card.call_input(&vec![0.0_f32; period], Duration::ZERO, Duration::ZERO);
             let status = input.status();
             if let Some(last) = status.frames.checked_sub(1) {
                 assert_eq!(status.accepted_frame(Frame::new(last)), Some(last));
             }
-            mic.render(8_192);
+            inlet_graph.render(8_192);
             left -= period;
             if left == 0 {
                 break;
@@ -126,11 +126,11 @@ fn a_second_of_the_device_is_a_second_of_the_inlet() {
 #[test]
 fn a_tone_stays_clean() {
     for rate in RATES {
-        let (mut mic, fake, _input) = mono(rate);
+        let (mut inlet_graph, card, _input) = open_mono(rate);
         let tone = |frame: usize| (TAU * 1_000.0 * frame as f64 / f64::from(rate)).sin() as f32;
         let buffer: Vec<f32> = (0..rate as usize / 4).map(tone).collect();
-        fake.input(&buffer, Duration::ZERO, Duration::ZERO);
-        let heard = mic.render(12_000).remove(0);
+        card.call_input(&buffer, Duration::ZERO, Duration::ZERO);
+        let heard = inlet_graph.render(12_000).remove(0);
         // Whole periods of the tone.
         let (level, rest) = sine_and_rest(&heard[2_400..], 1_000.0, 48_000);
         assert!((level - 1.0).abs() < 1e-3, "{level} at {rate} Hz");
@@ -140,12 +140,17 @@ fn a_tone_stays_clean() {
 
 #[test]
 fn each_channel_is_the_one_that_was_picked() {
-    let (mut mic, writer) = inlet(ChannelMap::STEREO, 4_096);
-    let fake = Fake::new();
-    let _input = open(&fake, at(44_100, 3, SampleFormat::I16), &[2, 0], writer);
+    let (mut inlet_graph, writer) = build_inlet(ChannelMap::STEREO, 4_096);
+    let card = FakeCard::new();
+    let _input = open(
+        &card,
+        config_at(44_100, 3, SampleFormat::I16),
+        &[2, 0],
+        writer,
+    );
     let buffer = [8_192_i16, 0, -16_384].repeat(1_500);
-    fake.input(&buffer, Duration::ZERO, Duration::ZERO);
-    let heard = mic.render(1_600);
+    card.call_input(&buffer, Duration::ZERO, Duration::ZERO);
+    let heard = inlet_graph.render(1_600);
     for (channel, expected) in [(0, -0.5), (1, 0.25)] {
         let value = heard[channel][1_200];
         assert!((value - expected).abs() < 1e-4, "{value} is not {expected}");
@@ -155,12 +160,17 @@ fn each_channel_is_the_one_that_was_picked() {
 #[test]
 fn a_callback_does_not_allocate_and_counts_what_does_not_fit() {
     for rate in RATES {
-        let (_mic, writer) = inlet(ChannelMap::STEREO, 100);
-        let fake = Fake::new();
-        let input = open(&fake, at(rate, 2, SampleFormat::I16), &[0, 1], writer);
+        let (_inlet_graph, writer) = build_inlet(ChannelMap::STEREO, 100);
+        let card = FakeCard::new();
+        let input = open(
+            &card,
+            config_at(rate, 2, SampleFormat::I16),
+            &[0, 1],
+            writer,
+        );
         let buffer = vec![0_i16; 6_000];
         assert_no_alloc::assert_no_alloc(|| {
-            fake.input(&buffer, Duration::ZERO, Duration::ZERO);
+            card.call_input(&buffer, Duration::ZERO, Duration::ZERO);
         });
         let status = input.status();
         assert_eq!(status.dropped, status.frames - 100);
@@ -169,34 +179,34 @@ fn a_callback_does_not_allocate_and_counts_what_does_not_fit() {
 
 #[test]
 fn a_device_with_the_rate_of_the_inlet_is_not_converted() {
-    let (mut mic, fake, _input) = mono(48_000);
+    let (mut inlet_graph, card, _input) = open_mono(48_000);
     let buffer = [0.25_f32, -0.5, 0.125];
-    fake.input(&buffer, Duration::ZERO, Duration::ZERO);
-    assert_eq!(mic.render(3), [buffer.to_vec()]);
+    card.call_input(&buffer, Duration::ZERO, Duration::ZERO);
+    assert_eq!(inlet_graph.render(3), [buffer.to_vec()]);
 }
 
 #[test]
 fn a_rate_that_cannot_be_converted_gives_the_writer_back() {
-    let (_mic, mut writer) = inlet(ChannelMap::MONO, 64);
-    let fake = Fake::new();
+    let (_inlet_graph, mut writer) = build_inlet(ChannelMap::MONO, 64);
+    let card = FakeCard::new();
     for rate in [44_100.5, 700.0, 3_100_000.0] {
         let config = StreamConfig {
             sample_rate: SampleRate::new(rate).unwrap(),
-            ..config(1)
+            ..stream_config(1)
         };
-        let error = Input::open_resampled(&fake.device(), config, &[0], writer).unwrap_err();
+        let error = Input::open_resampled(&card.to_device(), config, &[0], writer).unwrap_err();
         assert!(matches!(error.kind(), OpenErrorKind::Rate { .. }), "{rate}");
         writer = error.into_inner();
     }
-    open(&fake, at(44_100, 1, SampleFormat::F32), &[0], writer);
+    open(&card, config_at(44_100, 1, SampleFormat::F32), &[0], writer);
 }
 
 #[test]
 fn an_empty_callback_counts_nothing() {
     for rate in RATES {
-        let (_mic, fake, input) = mono(rate);
+        let (_inlet_graph, card, input) = open_mono(rate);
         for frames in [0, 0, 0, 100, 0, 1, 0, 300] {
-            fake.input(&vec![0.0_f32; frames], Duration::ZERO, Duration::ZERO);
+            card.call_input(&vec![0.0_f32; frames], Duration::ZERO, Duration::ZERO);
         }
         let status = input.status();
         let writer = input.stop().unwrap();
@@ -207,9 +217,9 @@ fn an_empty_callback_counts_nothing() {
 /// The filter's delay reaches back to before the clock began, but the latency is known.
 #[test]
 fn a_clock_that_just_started_has_a_latency() {
-    let (_mic, fake, input) = mono(16_000);
+    let (_inlet_graph, card, input) = open_mono(16_000);
     let ms = Duration::from_millis;
-    fake.input(&[0.0_f32; 96], ms(7), ms(1));
+    card.call_input(&[0.0_f32; 96], ms(7), ms(1));
     let status = input.status();
     assert!(status.latency.unwrap() > ms(13));
     assert_eq!(status.captured_at(Frame::new(0)), None);
@@ -218,10 +228,10 @@ fn a_clock_that_just_started_has_a_latency() {
 #[test]
 fn an_inlet_without_channels_records_nothing() {
     for rate in [16_000, 48_000] {
-        let (_mic, writer) = inlet(ChannelMap::EMPTY, 64);
-        let fake = Fake::new();
-        let input = open(&fake, at(rate, 1, SampleFormat::F32), &[], writer);
-        fake.input(&[0.5_f32; 10], Duration::ZERO, Duration::ZERO);
+        let (_inlet_graph, writer) = build_inlet(ChannelMap::EMPTY, 64);
+        let card = FakeCard::new();
+        let input = open(&card, config_at(rate, 1, SampleFormat::F32), &[], writer);
+        card.call_input(&[0.5_f32; 10], Duration::ZERO, Duration::ZERO);
         assert!(input.next_event().is_none());
         assert_eq!(input.status().callbacks, 1);
     }

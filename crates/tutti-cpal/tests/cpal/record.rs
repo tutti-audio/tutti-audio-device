@@ -3,10 +3,10 @@
 #[path = "../../examples/record/take.rs"]
 mod take;
 
-use crate::fake::Fake;
+use crate::fake::FakeCard;
 use std::io::Cursor;
 use std::time::Duration;
-use take::{Recorder, Side};
+use take::{DeviceSetup, Recorder};
 use tutti_cpal::cpal::{Error, ErrorKind};
 use tutti_cpal::tutti_audio_device::StreamConfig;
 use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelMap, SampleFormat};
@@ -15,13 +15,13 @@ use tutti_cpal::tutti_audio_device::web_time::Instant;
 
 const RATE: usize = 48_000;
 /// The frames of a bar of four beats at 120 a minute.
-const BAR: usize = 96_000;
+const BAR_FRAMES: usize = 96_000;
 /// What both devices' clocks read when input frame 0 is captured.
-const EPOCH: Duration = Duration::from_secs(1);
+const CLOCK_START: Duration = Duration::from_secs(1);
 
 /// The figures of a pair of devices.
 #[derive(Clone, Copy)]
-struct Devices {
+struct DeviceFigures {
     /// The frames of each callback.
     input_frames: usize,
     output_frames: usize,
@@ -37,7 +37,7 @@ struct Devices {
     drift: f64,
 }
 
-impl Devices {
+impl DeviceFigures {
     fn new(input_frames: usize, output_frames: usize, input_ms: u64, output_ms: u64) -> Self {
         Self {
             input_frames,
@@ -51,68 +51,68 @@ impl Devices {
     }
 }
 
-fn frames(time: Duration) -> usize {
+fn to_frames(time: Duration) -> usize {
     (time.as_secs_f64() * RATE as f64).round() as usize
 }
 
-fn time(frames: usize) -> Duration {
+fn to_duration(frames: usize) -> Duration {
     Duration::from_secs_f64(frames as f64 / RATE as f64)
 }
 
 /// The two devices and what went through them.
-struct Room {
-    devices: Devices,
-    input: Fake,
-    output: Fake,
+struct Simulation {
+    devices: DeviceFigures,
+    input: FakeCard,
+    output: FakeCard,
     input_calls: usize,
     output_calls: usize,
     /// Everything played.
-    heard: Vec<f32>,
+    played_samples: Vec<f32>,
 }
 
-impl Room {
-    fn new(devices: Devices) -> Self {
-        let room = Self {
+impl Simulation {
+    fn new(devices: DeviceFigures) -> Self {
+        let simulation = Self {
             devices,
-            input: Fake::new(),
-            output: Fake::new(),
+            input: FakeCard::new(),
+            output: FakeCard::new(),
             input_calls: 0,
             output_calls: 0,
-            heard: Vec::new(),
+            played_samples: Vec::new(),
         };
         let start = Instant::now();
-        for (fake, frames) in [
-            (&room.input, devices.input_frames),
-            (&room.output, devices.output_frames),
+        for (card, frames) in [
+            (&simulation.input, devices.input_frames),
+            (&simulation.output, devices.output_frames),
         ] {
-            fake.run_clock(start, EPOCH);
-            fake.set_buffer_size(frames as u32);
+            card.run_clock(start, CLOCK_START);
+            card.set_buffer_size(frames as u32);
         }
-        room
+        simulation
     }
 
-    fn record(&self, monitor: bool) -> Recorder<Cursor<Vec<u8>>> {
+    fn start_recorder(&self, monitor: bool) -> Recorder<Cursor<Vec<u8>>> {
         let config = StreamConfig {
             channels: ChannelMap::MONO,
             sample_rate: SampleRate::new(RATE as f64).unwrap(),
             format: SampleFormat::F32,
             buffer_size: None,
         };
-        let (input, output) = (self.input.device(), self.output.device());
-        let side = |device| Side { device, config };
+        let (input, output) = (self.input.to_device(), self.output.to_device());
+        let device_setup = |device| DeviceSetup { device, config };
         let file = Cursor::new(Vec::new());
-        Recorder::start(side(&input), side(&output), monitor, file).unwrap()
+        Recorder::start(device_setup(&input), device_setup(&output), monitor, file).unwrap()
     }
 
     /// The next callback of whichever device has one first, `microphone` saying what input
     /// frame `n` is; `true` for an output callback.
-    fn call(&mut self, microphone: impl Fn(usize) -> f32) -> bool {
+    fn call_next_device(&mut self, microphone: impl Fn(usize) -> f32) -> bool {
         let devices = self.devices;
         let first = self.input_calls * devices.input_frames;
-        let captured = EPOCH + time(first).div_f64(1.0 + devices.drift * 1e-6);
+        let captured = CLOCK_START + to_duration(first).div_f64(1.0 + devices.drift * 1e-6);
         let arrives = captured + devices.input_latency;
         let frame = self.output_calls * devices.output_frames;
-        let plays = EPOCH + devices.input_latency + devices.output_late + time(frame);
+        let plays = CLOCK_START + devices.input_latency + devices.output_late + to_duration(frame);
         if arrives <= plays {
             let buffer: Vec<f32> = (first..first + devices.input_frames)
                 .map(microphone)
@@ -122,14 +122,14 @@ impl Room {
             } else {
                 arrives + Duration::from_millis(1)
             };
-            self.input.input(&buffer, arrives, captured);
+            self.input.call_input(&buffer, arrives, captured);
             self.input_calls += 1;
             false
         } else {
             let mut buffer = vec![0.0_f32; devices.output_frames];
             self.output
-                .output(&mut buffer, plays, plays + devices.output_latency);
-            self.heard.extend_from_slice(&buffer);
+                .call_output(&mut buffer, plays, plays + devices.output_latency);
+            self.played_samples.extend_from_slice(&buffer);
             self.output_calls += 1;
             true
         }
@@ -141,8 +141,8 @@ impl Room {
         recorder: &mut Recorder<Cursor<Vec<u8>>>,
         microphone: impl Fn(usize) -> f32 + Copy,
     ) -> Result<(), String> {
-        while self.heard.len() < 3 * BAR {
-            if self.call(microphone) {
+        while self.played_samples.len() < 3 * BAR_FRAMES {
+            if self.call_next_device(microphone) {
                 match recorder.tick(Instant::now()) {
                     Ok(true) => return Ok(()),
                     Ok(false) => {}
@@ -155,7 +155,7 @@ impl Room {
 }
 
 /// The samples of a mono `f32` WAV file.
-fn samples(file: &[u8]) -> Vec<f32> {
+fn read_samples(file: &[u8]) -> Vec<f32> {
     let data = file.windows(4).position(|bytes| bytes == b"data").unwrap() + 8;
     let (samples, _) = file[data..].as_chunks::<4>();
     samples
@@ -166,25 +166,26 @@ fn samples(file: &[u8]) -> Vec<f32> {
 
 /// A player hears the output frame `into` frames after the punch in and answers it at once with
 /// one sample: it belongs on frame `into` of the take.
-fn pulse_lands_on_its_frame(devices: Devices, into: usize) {
-    let mut room = Room::new(devices);
-    let mut recorder = room.record(false);
+fn pulse_lands_on_its_frame(devices: DeviceFigures, into: usize) {
+    let mut simulation = Simulation::new(devices);
+    let mut recorder = simulation.start_recorder(false);
     // The play starts one output buffer in, and the punch a bar after it.
-    let punch = devices.output_frames + BAR;
+    let punch = devices.output_frames + BAR_FRAMES;
     let answered = punch + into;
     // Output frame `f` is heard at this many frames past `f` on the input's count.
-    let apart = devices.input_latency + devices.output_late + devices.output_latency;
-    let nominal = (answered + frames(apart)) as f64;
+    let heard_offset = devices.input_latency + devices.output_late + devices.output_latency;
+    let nominal = (answered + to_frames(heard_offset)) as f64;
     let pulse = (nominal * (1.0 + devices.drift * 1e-6)).round() as usize;
-    room.until_recorded(
-        &mut recorder,
-        move |frame| if frame == pulse { 0.9 } else { 0.0 },
-    )
-    .unwrap();
+    simulation
+        .until_recorded(
+            &mut recorder,
+            move |frame| if frame == pulse { 0.9 } else { 0.0 },
+        )
+        .unwrap();
     let (file, report) = recorder.finish().unwrap();
-    let take = samples(file.get_ref());
+    let take = read_samples(file.get_ref());
 
-    assert_eq!((report.frames, take.len()), (BAR as u64, BAR));
+    assert_eq!((report.frames, take.len()), (BAR_FRAMES as u64, BAR_FRAMES));
     let losses = [
         report.holes,
         report.tap_lost,
@@ -206,16 +207,16 @@ fn pulse_lands_on_its_frame(devices: Devices, into: usize) {
 
 #[test]
 fn a_pulse_played_in_time_lands_on_its_frame_of_the_take() {
-    pulse_lands_on_its_frame(Devices::new(480, 480, 30, 20), 10_000);
-    pulse_lands_on_its_frame(Devices::new(480, 480, 45, 5), 10_000);
+    pulse_lands_on_its_frame(DeviceFigures::new(480, 480, 30, 20), 10_000);
+    pulse_lands_on_its_frame(DeviceFigures::new(480, 480, 45, 5), 10_000);
 }
 
 // With one device's callbacks several of the other's, the inlet's ring goes far up and down
 // about its level, and the delay stays where the start put it.
 #[test]
 fn a_take_starts_in_its_place_whatever_the_callbacks_bring() {
-    pulse_lands_on_its_frame(Devices::new(256, 1024, 30, 20), 10_000);
-    pulse_lands_on_its_frame(Devices::new(1024, 256, 30, 20), 10_000);
+    pulse_lands_on_its_frame(DeviceFigures::new(256, 1024, 30, 20), 10_000);
+    pulse_lands_on_its_frame(DeviceFigures::new(1024, 256, 30, 20), 10_000);
 }
 
 // The inlet has not learned the difference this soon, and a sound drifts from its place as the
@@ -223,7 +224,7 @@ fn a_take_starts_in_its_place_whatever_the_callbacks_bring() {
 #[test]
 fn a_take_starts_in_its_place_with_the_devices_clocks_apart() {
     for drift in [1000.0, -1000.0] {
-        let mut devices = Devices::new(480, 480, 30, 20);
+        let mut devices = DeviceFigures::new(480, 480, 30, 20);
         devices.drift = drift;
         pulse_lands_on_its_frame(devices, 200);
     }
@@ -232,45 +233,49 @@ fn a_take_starts_in_its_place_with_the_devices_clocks_apart() {
 #[test]
 fn a_pulse_lands_on_its_frame_after_the_input_dropped_frames() {
     // The input runs 0.4 s before the output takes anything: more than the inlet's ring holds.
-    let mut devices = Devices::new(480, 480, 30, 20);
+    let mut devices = DeviceFigures::new(480, 480, 30, 20);
     devices.output_late = Duration::from_millis(400);
     pulse_lands_on_its_frame(devices, 10_000);
 }
 
 #[test]
 fn a_take_that_no_reading_can_place_is_refused() {
-    let mut devices = Devices::new(480, 480, 30, 20);
+    let mut devices = DeviceFigures::new(480, 480, 30, 20);
     devices.input_is_timed = false;
-    let mut room = Room::new(devices);
-    let mut recorder = room.record(false);
-    let error = room.until_recorded(&mut recorder, |_| 0.0).unwrap_err();
+    let mut simulation = Simulation::new(devices);
+    let mut recorder = simulation.start_recorder(false);
+    let error = simulation
+        .until_recorded(&mut recorder, |_| 0.0)
+        .unwrap_err();
     assert!(error.contains("could not be placed"), "{error}");
 }
 
 #[test]
 fn the_input_is_heard_only_when_monitoring() {
     for (monitor, level) in [(false, 0.0), (true, 0.05)] {
-        let mut room = Room::new(Devices::new(480, 480, 30, 20));
-        let _recorder = room.record(monitor);
-        while room.heard.len() <= 12_000 {
-            room.call(|_| 0.5);
+        let mut simulation = Simulation::new(DeviceFigures::new(480, 480, 30, 20));
+        let _recorder = simulation.start_recorder(monitor);
+        while simulation.played_samples.len() <= 12_000 {
+            simulation.call_next_device(|_| 0.5);
         }
         // Between the first click and the second, once the inlet has started.
-        let between = room.heard[12_000];
+        let between = simulation.played_samples[12_000];
         assert!((between - level).abs() < 0.001, "{monitor}: {between}");
     }
 }
 
 #[test]
 fn a_recording_ends_when_a_stream_stalls_or_goes() {
-    let mut room = Room::new(Devices::new(480, 480, 30, 20));
-    let mut recorder = room.record(false);
-    while !room.call(|_| 0.0) {}
+    let mut simulation = Simulation::new(DeviceFigures::new(480, 480, 30, 20));
+    let mut recorder = simulation.start_recorder(false);
+    while !simulation.call_next_device(|_| 0.0) {}
     let start = Instant::now();
     assert!(!recorder.tick(start).unwrap());
     let stalled = recorder.tick(start + Duration::from_secs(2));
     assert!(stalled.unwrap_err().to_string().contains("stopped calling"));
-    room.input.error(Error::new(ErrorKind::DeviceNotAvailable));
+    simulation
+        .input
+        .call_error(Error::new(ErrorKind::DeviceNotAvailable));
     let gone = recorder.tick(start);
     assert!(gone.unwrap_err().to_string().contains("gone"));
 }

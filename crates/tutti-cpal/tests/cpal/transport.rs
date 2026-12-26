@@ -3,7 +3,7 @@
 #[path = "../../examples/transport/player.rs"]
 mod player;
 
-use crate::fake::Fake;
+use crate::fake::FakeCard;
 use player::Player;
 use std::time::Duration;
 use tutti_cpal::tutti_audio_device::StreamConfig;
@@ -17,25 +17,25 @@ const PERIOD: usize = 480;
 /// The frames of a beat at 120 a minute.
 const BEAT: usize = 24_000;
 
-struct Rig {
-    fake: Fake,
+struct TestPlayer {
+    card: FakeCard,
     player: Player,
     heard: Vec<f32>,
 }
 
-impl Rig {
+impl TestPlayer {
     fn new() -> Self {
-        let fake = Fake::new();
-        fake.set_buffer_size(PERIOD as u32);
+        let card = FakeCard::new();
+        card.set_buffer_size(PERIOD as u32);
         let config = StreamConfig {
             channels: ChannelMap::MONO,
             sample_rate: SampleRate::HZ_48000,
             format: SampleFormat::F32,
             buffer_size: None,
         };
-        let player = Player::open(&fake.device(), config).unwrap();
+        let player = Player::open(&card.to_device(), config).unwrap();
         Self {
-            fake,
+            card,
             player,
             heard: Vec::new(),
         }
@@ -45,8 +45,8 @@ impl Rig {
     fn run(&mut self, callbacks: usize) {
         for _ in 0..callbacks {
             let mut buffer = [0.0_f32; PERIOD];
-            self.fake
-                .output(&mut buffer, Duration::ZERO, Duration::ZERO);
+            self.card
+                .call_output(&mut buffer, Duration::ZERO, Duration::ZERO);
             self.heard.extend_from_slice(&buffer);
             self.player.tick();
         }
@@ -68,14 +68,14 @@ fn starts_on(onset: usize, frame: usize) -> bool {
 
 #[test]
 fn a_command_takes_effect_one_callback_after_the_newest_frame() {
-    let mut rig = Rig::new();
-    rig.player
+    let mut app = TestPlayer::new();
+    app.player
         .send(Command::Play { at: At::NextBlock })
         .unwrap();
-    rig.run(120);
-    let first = rig.onset(0);
+    app.run(120);
+    let first = app.onset(0);
     assert!(starts_on(first, PERIOD), "{first}");
-    let second = rig.onset(PERIOD + BEAT / 2);
+    let second = app.onset(PERIOD + BEAT / 2);
     assert!(starts_on(second, PERIOD + BEAT), "{second}");
 
     // While playing: a stop, then a play from beat 0 once the last click has rung out.
@@ -83,43 +83,43 @@ fn a_command_takes_effect_one_callback_after_the_newest_frame() {
         at: At::NextBlock,
         mode: StopMode::Stop,
     };
-    rig.player.send(stop).unwrap();
-    rig.run(100);
-    let sent = rig.heard.len();
-    rig.player
+    app.player.send(stop).unwrap();
+    app.run(100);
+    let sent = app.heard.len();
+    app.player
         .send(Command::Play { at: At::NextBlock })
         .unwrap();
-    rig.run(20);
-    let again = rig.onset(sent - 50 * PERIOD);
+    app.run(20);
+    let again = app.onset(sent - 50 * PERIOD);
     assert!(starts_on(again, sent + PERIOD), "{again} {sent}");
     // Each change here is due on the first frame of a callback, and was followed on it.
-    assert_eq!(rig.player.late_changes(), 0);
-    assert_eq!(rig.player.status().next_frame.get(), rig.heard.len() as u64);
+    assert_eq!(app.player.late_changes(), 0);
+    assert_eq!(app.player.status().next_frame.get(), app.heard.len() as u64);
 }
 
 #[test]
 fn an_app_that_ticks_can_send_more_commands_than_the_queue_holds() {
-    let mut rig = Rig::new();
+    let mut app = TestPlayer::new();
     let region = LoopRegion::new(Beat::new(0.0), Beat::new(4.0)).unwrap();
     for number in 0..100 {
         let command = Command::Loop {
             region: (number % 2 == 0).then_some(region),
             at: At::NextBlock,
         };
-        rig.player.send(command).unwrap();
-        rig.run(2);
+        app.player.send(command).unwrap();
+        app.run(2);
     }
-    assert_eq!(rig.player.late_changes(), 0);
+    assert_eq!(app.player.late_changes(), 0);
 }
 
 #[test]
 fn a_command_timed_at_a_frame_reaches_the_clicks_on_it() {
-    let mut rig = Rig::new();
+    let mut app = TestPlayer::new();
     let frame = 3 * PERIOD + 100;
     let at = At::Frame(Frame::new(frame as u64));
-    rig.player.send(Command::Play { at }).unwrap();
-    rig.run(20);
-    let first = rig.onset(0);
+    app.player.send(Command::Play { at }).unwrap();
+    app.run(20);
+    let first = app.onset(0);
     assert!(starts_on(first, frame), "{first}");
-    assert_eq!(rig.player.late_changes(), 0);
+    assert_eq!(app.player.late_changes(), 0);
 }

@@ -1,7 +1,8 @@
 //! A graph that plays on whichever device there is.
 
 use crate::connection::{
-    self, Connection, DeviceStream, FoundDevice, OpenFailure, OpenResult, Shared, lock,
+    self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
+    lock_stream,
 };
 use crate::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, OpenDevice, Output,
@@ -96,7 +97,7 @@ impl GraphOutput {
 /// Devices are compared by their [`output_id`](OutputDevice::output_id), or by their names and
 /// their order if they have none.
 pub struct OutputConnection<F: Float> {
-    connection: Connection<Output<F>>,
+    connection: DeviceConnection<Output<F>>,
 }
 
 impl<F: Float + rubato::Sample> OutputConnection<F> {
@@ -114,22 +115,22 @@ impl<F: Float + rubato::Sample> OutputConnection<F> {
         D: OutputDevice + 'static,
         I: IntoIterator<Item = D>,
     {
-        let outputs: Arc<[GraphOutput]> = graph_outputs.into_iter().collect();
+        let graph_outputs: Arc<[GraphOutput]> = graph_outputs.into_iter().collect();
         let find_devices = move || {
-            let found = |device: D| {
-                let outputs = Arc::clone(&outputs);
+            let to_found_device = |device: D| {
+                let graph_outputs = Arc::clone(&graph_outputs);
                 FoundDevice {
                     id: device.output_id(),
                     name: device.to_string(),
-                    open: Box::new(move |renderer, config: &ConnectionConfig| {
-                        open(&device, renderer, &outputs, config)
+                    open_stream: Box::new(move |renderer, config: &ConnectionConfig| {
+                        open_output(&device, renderer, &graph_outputs, config)
                     }),
                 }
             };
-            find_devices().into_iter().map(found).collect()
+            find_devices().into_iter().map(to_found_device).collect()
         };
         Self {
-            connection: Connection::new(renderer, config, Box::new(find_devices)),
+            connection: DeviceConnection::new(renderer, config, Box::new(find_devices)),
         }
     }
 }
@@ -181,7 +182,7 @@ impl<F: Float> OutputConnection<F> {
     where
         F: 'static,
     {
-        OutputClock(Arc::clone(self.connection.shared()) as Arc<dyn ReadOutput>)
+        OutputClock(Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadOutput>)
     }
 
     /// Changes the configuration, and opens the device again with it if it has to.
@@ -223,31 +224,31 @@ impl<F: Float> fmt::Debug for OutputConnection<F> {
     }
 }
 
-/// Opens `device` for the first of `outputs` that it can play.
-fn open<F: Float + rubato::Sample>(
+/// Opens `device` for the first of `graph_outputs` that it can play.
+fn open_output<F: Float + rubato::Sample>(
     device: &impl OutputDevice,
     renderer: Renderer<F>,
-    outputs: &[GraphOutput],
+    graph_outputs: &[GraphOutput],
     config: &ConnectionConfig,
 ) -> OpenResult<Output<F>> {
-    let graph = renderer.config().sample_rate();
-    let chosen = device
-        .output_config(Some(graph))
+    let graph_rate = renderer.config().sample_rate();
+    let settings = device
+        .output_config(Some(graph_rate))
         .map_err(ConnectionError::from)
-        .and_then(|mut stream| {
-            config.check_rate(&stream, graph)?;
-            config.set_buffer_size(&mut stream, graph);
-            let routing = choose_routing(outputs, config, &mut stream)?;
-            Ok((stream, routing))
+        .and_then(|mut stream_config| {
+            config.check_sample_rate(&stream_config, graph_rate)?;
+            config.set_buffer_size(&mut stream_config, graph_rate);
+            let routing = choose_routing(graph_outputs, config, &mut stream_config)?;
+            Ok((stream_config, routing))
         });
-    let (stream, routing) = match chosen {
-        Ok(chosen) => chosen,
+    let (stream_config, routing) = match settings {
+        Ok(settings) => settings,
         Err(error) => return Err(OpenFailure::new(error, renderer)),
     };
-    match Output::open_resampled(device, stream, routing, renderer) {
+    match Output::open_resampled(device, stream_config, routing, renderer) {
         Ok(output) => {
-            let stream = output.config();
-            Ok((output, stream))
+            let opened_config = output.config();
+            Ok((output, opened_config))
         }
         Err(refused) => {
             let error = connection::to_connection_error(refused.kind());
@@ -258,29 +259,29 @@ fn open<F: Float + rubato::Sample>(
 
 /// Returns what plays where. A stream gets more channels if ones that it does not have are chosen.
 fn choose_routing(
-    outputs: &[GraphOutput],
+    graph_outputs: &[GraphOutput],
     config: &ConnectionConfig,
-    stream: &mut StreamConfig,
+    stream_config: &mut StreamConfig,
 ) -> Result<Routing, ConnectionError> {
     let routing = if let Some(chosen) = &config.channels {
-        connection::ensure_channels(stream, chosen);
-        let output = outputs
+        connection::ensure_channels(stream_config, chosen);
+        let output = graph_outputs
             .iter()
             .find(|output| output.channels.channels().count() == chosen.len());
         output.map(|output| Routing::with_channels(output.key, chosen))
     } else {
-        let mut routings = outputs
-            .iter()
-            .filter_map(|output| Routing::by_speaker(output.key, output.channels, stream.channels));
+        let mut routings = graph_outputs.iter().filter_map(|output| {
+            Routing::by_speaker(output.key, output.channels, stream_config.channels)
+        });
         routings.next()
     };
     routing.ok_or_else(|| {
         let chosen = config.channels.as_ref();
         ConnectionError::Channels {
-            device: chosen.map_or(stream.channels.channels(), |chosen| {
-                connection::channel_count(chosen)
+            device: chosen.map_or(stream_config.channels.channels(), |chosen| {
+                connection::to_channel_count(chosen)
             }),
-            graph: outputs
+            graph: graph_outputs
                 .first()
                 .map_or(ChannelCount::from_count(0), |output| {
                     output.channels.channels()
@@ -308,7 +309,7 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::next_event(self)
     }
 
-    fn callbacks(&self) -> u64 {
+    fn callback_count(&self) -> u64 {
         self.status().callbacks
     }
 
@@ -337,17 +338,17 @@ impl<F: Float> DeviceStream for Output<F> {
 /// What a clock reads, whatever the float of the graph.
 trait ReadOutput: Send + Sync {
     /// The status of the device that is open, or the frame to go on with if there is none.
-    fn read(&self) -> Result<Status, u64>;
+    fn read_status(&self) -> Result<Status, u64>;
 }
 
-impl<F: Float> ReadOutput for Mutex<Shared<Output<F>>> {
-    fn read(&self) -> Result<Status, u64> {
-        let shared = lock(self);
-        shared
+impl<F: Float> ReadOutput for Mutex<SharedStream<Output<F>>> {
+    fn read_status(&self) -> Result<Status, u64> {
+        let shared_stream = lock_stream(self);
+        shared_stream
             .stream
             .as_ref()
             .map(Output::status)
-            .ok_or(shared.next_frame)
+            .ok_or(shared_stream.next_frame)
     }
 }
 
@@ -382,14 +383,14 @@ impl OutputClock {
     /// The counts begin again with each device.
     #[must_use]
     pub fn status(&self) -> Option<Status> {
-        self.0.read().ok()
+        self.0.read_status().ok()
     }
 
     /// Returns the first frame that is not rendered yet.
     #[must_use]
     pub fn rendered(&self) -> Frame {
         self.0
-            .read()
+            .read_status()
             .map_or_else(Frame::new, |status| status.rendered)
     }
 
@@ -400,7 +401,7 @@ impl OutputClock {
     /// frame is therefore a little earlier after a device was closed than before.
     #[must_use]
     pub fn earliest_frame(&self, graph_latency: Samples) -> Frame {
-        match self.0.read() {
+        match self.0.read_status() {
             Ok(status) => status.earliest_frame(graph_latency),
             Err(frames) => Frame::new(frames.saturating_add(graph_latency.get() as u64)),
         }

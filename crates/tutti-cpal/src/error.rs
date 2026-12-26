@@ -6,7 +6,7 @@ use tutti_audio_device::{DeviceError, DeviceErrorKind};
 // cpal gives no way to take the message out, and copying it allocates, maybe on the audio thread.
 // cpal made it there too, and the device has failed or changed by then. A dropout, which can come at
 // any time while it plays, is counted before it gets here.
-pub(crate) fn device_error(error: cpal::Error) -> DeviceError {
+pub(crate) fn to_device_error(error: cpal::Error) -> DeviceError {
     use cpal::ErrorKind;
     let kind = match error.kind() {
         ErrorKind::DeviceNotAvailable => DeviceErrorKind::NotAvailable,

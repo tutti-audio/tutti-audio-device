@@ -50,7 +50,7 @@ use web_time::Instant;
 pub struct StallTimer {
     timeout: Duration,
     /// The count last seen to move, and when.
-    moved: Option<(u64, Instant)>,
+    last_change: Option<(u64, Instant)>,
 }
 
 impl StallTimer {
@@ -64,7 +64,7 @@ impl StallTimer {
     pub fn new(timeout: Duration) -> Self {
         Self {
             timeout,
-            moved: None,
+            last_change: None,
         }
     }
 
@@ -73,12 +73,12 @@ impl StallTimer {
     /// `callbacks` is [`Status::callbacks`](crate::Status::callbacks). The first call only records
     /// the count and the time. See the [type's example](Self#examples).
     pub fn poll(&mut self, callbacks: u64, now: Instant) -> bool {
-        match self.moved {
+        match self.last_change {
             Some((seen, since)) if seen == callbacks => {
                 now.saturating_duration_since(since) >= self.timeout
             }
             _ => {
-                self.moved = Some((callbacks, now));
+                self.last_change = Some((callbacks, now));
                 false
             }
         }

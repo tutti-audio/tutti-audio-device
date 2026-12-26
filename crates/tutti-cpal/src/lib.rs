@@ -116,8 +116,8 @@
 //! * `wasm-bindgen`: WebAudio, for web browsers.
 //! * `serde`: saves a [`DeviceId`](tutti_audio_device::DeviceId) with the settings of an app.
 //!
-//! Each but `serde` turns on the cpal feature of the same name; cpal's documentation says what each needs
-//! to build.
+//! Each but `serde` turns on the cpal feature of the same name; cpal's documentation says what each
+//! needs to build.
 #![forbid(unsafe_code)]
 
 mod capabilities;

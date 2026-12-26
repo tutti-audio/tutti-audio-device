@@ -1,7 +1,7 @@
 //! Which configuration a device is opened with.
 
-use crate::fake::Fake;
-use crate::rig::{config, graph, ramp, speaker};
+use crate::fake::FakeCard;
+use crate::setup::{build_graph, ramp_signal, speaker_key, stream_config};
 use tutti_cpal::cpal::{
     BufferSize, Error, ErrorKind, SampleFormat as CpalFormat, SupportedBufferSize,
     SupportedStreamConfig, SupportedStreamConfigRange,
@@ -14,21 +14,24 @@ use tutti_cpal::tutti_audio_device::{
     Routing, StreamConfig,
 };
 
-const SIZES: SupportedBufferSize = SupportedBufferSize::Range { min: 64, max: 1024 };
+const BUFFER_SIZES: SupportedBufferSize = SupportedBufferSize::Range { min: 64, max: 1024 };
 
-fn default(channels: u16, rate: u32, format: CpalFormat) -> SupportedStreamConfig {
-    SupportedStreamConfig::new(channels, rate, SIZES, format)
+fn default_config(channels: u16, rate: u32, format: CpalFormat) -> SupportedStreamConfig {
+    SupportedStreamConfig::new(channels, rate, BUFFER_SIZES, format)
 }
 
 fn range(channels: u16, min: u32, max: u32, format: CpalFormat) -> SupportedStreamConfigRange {
-    SupportedStreamConfigRange::new(channels, min, max, SIZES, format)
+    SupportedStreamConfigRange::new(channels, min, max, BUFFER_SIZES, format)
 }
 
 /// What a device states for `sample_rate`: the channels, the rate and the format.
-fn chosen(fake: &Fake, sample_rate: Option<SampleRate>) -> (usize, f64, SampleFormat) {
-    let output = fake.device().output_config(sample_rate).unwrap();
+fn find_chosen_config(
+    card: &FakeCard,
+    sample_rate: Option<SampleRate>,
+) -> (usize, f64, SampleFormat) {
+    let output = card.to_device().output_config(sample_rate).unwrap();
     // The two directions choose alike.
-    assert_eq!(fake.device().input_config(sample_rate), Ok(output));
+    assert_eq!(card.to_device().input_config(sample_rate), Ok(output));
     assert_eq!(output.buffer_size, None);
     let StreamConfig {
         channels,
@@ -41,37 +44,40 @@ fn chosen(fake: &Fake, sample_rate: Option<SampleRate>) -> (usize, f64, SampleFo
 
 #[test]
 fn a_device_prefers_its_default() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![range(6, 44_100, 96_000, CpalFormat::F32)];
-    fake.support(default(2, 44_100, CpalFormat::I16), supported);
-    assert_eq!(chosen(&fake, None), (2, 44_100.0, SampleFormat::I16));
+    card.set_configs(default_config(2, 44_100, CpalFormat::I16), supported);
+    assert_eq!(
+        find_chosen_config(&card, None),
+        (2, 44_100.0, SampleFormat::I16)
+    );
 }
 
 #[test]
 fn a_device_plays_at_the_wanted_rate_with_the_channels_and_format_of_its_default() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![
         range(2, 44_100, 48_000, CpalFormat::I16),
         range(2, 44_100, 48_000, CpalFormat::F32),
         range(6, 44_100, 48_000, CpalFormat::I16),
     ];
-    fake.support(default(2, 44_100, CpalFormat::I16), supported);
+    card.set_configs(default_config(2, 44_100, CpalFormat::I16), supported);
     assert_eq!(
-        chosen(&fake, Some(SampleRate::HZ_48000)),
+        find_chosen_config(&card, Some(SampleRate::HZ_48000)),
         (2, 48_000.0, SampleFormat::I16)
     );
 }
 
 #[test]
 fn a_device_without_the_wanted_rate_prefers_its_default() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![range(2, 44_100, 44_100, CpalFormat::F32)];
-    fake.support(default(2, 44_100, CpalFormat::F32), supported);
+    card.set_configs(default_config(2, 44_100, CpalFormat::F32), supported);
     // The second is not a whole number, and must not count as the 44100 it is cut to.
     for wanted in [48_000.0, 44_100.5] {
         let wanted = SampleRate::new(wanted).unwrap();
         assert_eq!(
-            chosen(&fake, Some(wanted)),
+            find_chosen_config(&card, Some(wanted)),
             (2, 44_100.0, SampleFormat::F32)
         );
     }
@@ -85,26 +91,29 @@ fn a_format_without_a_conversion_is_not_chosen() {
         CpalFormat::U64,
         CpalFormat::DsdU8,
     ] {
-        let fake = Fake::new();
+        let card = FakeCard::new();
         let other = range(2, 48_000, 48_000, format);
-        fake.support(default(2, 48_000, format), vec![other]);
-        let error = fake.device().output_config(None).unwrap_err();
+        card.set_configs(default_config(2, 48_000, format), vec![other]);
+        let error = card.to_device().output_config(None).unwrap_err();
         assert_eq!(error.kind(), DeviceErrorKind::UnsupportedConfig);
         assert!(error.to_string().contains(&format.to_string()), "{error}");
 
         let supported = vec![other, range(2, 48_000, 48_000, CpalFormat::I32)];
-        fake.support(default(2, 48_000, format), supported);
-        assert_eq!(chosen(&fake, None), (2, 48_000.0, SampleFormat::I32));
+        card.set_configs(default_config(2, 48_000, format), supported);
+        assert_eq!(
+            find_chosen_config(&card, None),
+            (2, 48_000.0, SampleFormat::I32)
+        );
     }
 }
 
 #[test]
 fn without_a_conversion_for_its_default_a_device_plays_at_a_usual_rate() {
     let rate_of = |min, max| {
-        let fake = Fake::new();
+        let card = FakeCard::new();
         let supported = vec![range(2, min, max, CpalFormat::F32)];
-        fake.support(default(2, 48_000, CpalFormat::DsdU8), supported);
-        chosen(&fake, None).1
+        card.set_configs(default_config(2, 48_000, CpalFormat::DsdU8), supported);
+        find_chosen_config(&card, None).1
     };
     assert_eq!(rate_of(8_000, 192_000), 48_000.0);
     assert_eq!(rate_of(8_000, 44_100), 44_100.0);
@@ -114,49 +123,55 @@ fn without_a_conversion_for_its_default_a_device_plays_at_a_usual_rate() {
 
 #[test]
 fn the_wanted_rate_matters_more_than_the_format_of_the_default() {
-    let fake = Fake::new();
-    let default = default(2, 44_100, CpalFormat::F32);
+    let card = FakeCard::new();
+    let default = default_config(2, 44_100, CpalFormat::F32);
     let mut supported = vec![
         range(2, 44_100, 44_100, CpalFormat::F32),
         range(2, 48_000, 48_000, CpalFormat::U8),
     ];
-    fake.support(default, supported.clone());
+    card.set_configs(default, supported.clone());
     let wanted = Some(SampleRate::HZ_48000);
-    assert_eq!(chosen(&fake, wanted), (2, 48_000.0, SampleFormat::U8));
+    assert_eq!(
+        find_chosen_config(&card, wanted),
+        (2, 48_000.0, SampleFormat::U8)
+    );
     // Among the formats at that rate, the one that loses the least and can be converted.
     supported.extend(
         [CpalFormat::I32, CpalFormat::I16, CpalFormat::DsdU8]
             .map(|format| range(2, 48_000, 48_000, format)),
     );
-    fake.support(default, supported);
-    assert_eq!(chosen(&fake, wanted), (2, 48_000.0, SampleFormat::I32));
+    card.set_configs(default, supported);
+    assert_eq!(
+        find_chosen_config(&card, wanted),
+        (2, 48_000.0, SampleFormat::I32)
+    );
 }
 
 #[test]
 fn a_device_that_is_gone_has_no_configuration() {
-    let error = Fake::new().device().output_config(None).unwrap_err();
+    let error = FakeCard::new().to_device().output_config(None).unwrap_err();
     assert_eq!(error.kind(), DeviceErrorKind::NotAvailable);
 }
 
 /// Opens an output that wants `frames` at once.
-fn open(fake: &Fake, frames: usize) -> Output<f32> {
-    let (renderer, _graph) = graph(ChannelMap::MONO, ramp(), RenderMode::Realtime);
+fn open(card: &FakeCard, frames: usize) -> Output<f32> {
+    let (renderer, _graph) = build_graph(ChannelMap::MONO, ramp_signal(), RenderMode::Realtime);
     let config = StreamConfig {
         buffer_size: Some(Samples::new(frames)),
-        ..config(2)
+        ..stream_config(2)
     };
-    let routing = Routing::straight(speaker(), ChannelCount::MONO);
-    Output::open(&fake.device(), config, routing, renderer).unwrap()
+    let routing = Routing::straight(speaker_key(), ChannelCount::MONO);
+    Output::open(&card.to_device(), config, routing, renderer).unwrap()
 }
 
 #[test]
 fn a_device_gets_the_closest_buffer_size_it_has() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![range(2, 48_000, 48_000, CpalFormat::F32)];
-    fake.support(default(2, 48_000, CpalFormat::F32), supported);
+    card.set_configs(default_config(2, 48_000, CpalFormat::F32), supported);
     for (wanted, size) in [(1, 64), (512, 512), (4_096, 1_024)] {
-        let output = open(&fake, wanted);
-        let (opened, _) = fake.opened().unwrap();
+        let output = open(&card, wanted);
+        let (opened, _) = card.opened_config().unwrap();
         assert_eq!(opened.buffer_size, BufferSize::Fixed(size));
         drop(output);
     }
@@ -164,18 +179,18 @@ fn a_device_gets_the_closest_buffer_size_it_has() {
 
 #[test]
 fn a_device_that_refuses_a_buffer_size_opens_with_its_own() {
-    let fake = Fake::new();
-    fake.refuse_fixed_buffer();
-    let output = open(&fake, 128);
-    let asked: Vec<_> = fake
-        .asked()
+    let card = FakeCard::new();
+    card.refuse_fixed_buffer();
+    let output = open(&card, 128);
+    let asked: Vec<_> = card
+        .asked_configs()
         .iter()
         .map(|config| config.buffer_size)
         .collect();
     assert_eq!(asked, [BufferSize::Fixed(128), BufferSize::Default]);
     // The callback of the second try is the one that plays.
     let mut buffer = [9.0_f32; 4];
-    fake.output(&mut buffer, Default::default(), Default::default());
+    card.call_output(&mut buffer, Default::default(), Default::default());
     assert_eq!(buffer, [0.0, 0.0, 1.0 / 1_048_576.0, 0.0]);
     assert!(!output.is_closed());
 }
@@ -183,29 +198,41 @@ fn a_device_that_refuses_a_buffer_size_opens_with_its_own() {
 /// The app asks for a rate, and must not lose a channel for it.
 #[test]
 fn a_rate_with_fewer_channels_is_not_chosen() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let mono = range(1, 44_100, 44_100, CpalFormat::F32);
     let stereo = range(2, 48_000, 48_000, CpalFormat::F32);
     let six = range(6, 44_100, 44_100, CpalFormat::F32);
     let wanted = SampleRate::new(44_100.0);
-    fake.support(default(2, 48_000, CpalFormat::F32), vec![mono, stereo]);
-    assert_eq!(chosen(&fake, wanted), (2, 48_000.0, SampleFormat::F32));
-    fake.support(default(2, 48_000, CpalFormat::F32), vec![mono, stereo, six]);
-    assert_eq!(chosen(&fake, wanted), (6, 44_100.0, SampleFormat::F32));
+    card.set_configs(
+        default_config(2, 48_000, CpalFormat::F32),
+        vec![mono, stereo],
+    );
+    assert_eq!(
+        find_chosen_config(&card, wanted),
+        (2, 48_000.0, SampleFormat::F32)
+    );
+    card.set_configs(
+        default_config(2, 48_000, CpalFormat::F32),
+        vec![mono, stereo, six],
+    );
+    assert_eq!(
+        find_chosen_config(&card, wanted),
+        (6, 44_100.0, SampleFormat::F32)
+    );
 }
 
 #[test]
 fn a_configuration_of_cpal_can_be_opened() {
-    let device = Fake::new().device();
+    let device = FakeCard::new().to_device();
     let config = device
-        .stream_config(&default(8, 96_000, CpalFormat::I32))
+        .stream_config(&default_config(8, 96_000, CpalFormat::I32))
         .unwrap();
     // The fake is of no audio system, so nothing says which speakers it has.
     let eight = ChannelMap::Discrete(ChannelCount::from_count(8));
     assert_eq!(config.channels, eight);
     assert_eq!(config.sample_rate.get(), 96_000.0);
     assert_eq!(config.format, SampleFormat::I32);
-    let unknown = device.stream_config(&default(2, 48_000, CpalFormat::DsdU8));
+    let unknown = device.stream_config(&default_config(2, 48_000, CpalFormat::DsdU8));
     assert_eq!(
         unknown.unwrap_err().kind(),
         DeviceErrorKind::UnsupportedConfig
@@ -214,19 +241,19 @@ fn a_configuration_of_cpal_can_be_opened() {
 
 #[test]
 fn an_input_gets_the_closest_buffer_size_or_its_own() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![range(2, 48_000, 48_000, CpalFormat::F32)];
-    fake.support(default(2, 48_000, CpalFormat::F32), supported);
-    fake.refuse_fixed_buffer();
+    card.set_configs(default_config(2, 48_000, CpalFormat::F32), supported);
+    card.refuse_fixed_buffer();
     let (_inlet, writer) =
         Inlet::<f32>::new(ChannelMap::MONO, Samples::new(64), SampleRate::HZ_48000);
     let config = StreamConfig {
         buffer_size: Some(Samples::new(8)),
-        ..config(2)
+        ..stream_config(2)
     };
-    let input = Input::<f32>::open(&fake.device(), config, &[0], writer).unwrap();
-    let asked: Vec<_> = fake
-        .asked()
+    let input = Input::<f32>::open(&card.to_device(), config, &[0], writer).unwrap();
+    let asked: Vec<_> = card
+        .asked_configs()
         .iter()
         .map(|config| config.buffer_size)
         .collect();
@@ -236,28 +263,28 @@ fn an_input_gets_the_closest_buffer_size_or_its_own() {
 
 #[test]
 fn a_device_that_refuses_twice_gives_its_reason() {
-    let fake = Fake::new();
-    fake.refuse(ErrorKind::PermissionDenied);
-    let (renderer, _graph) = graph(ChannelMap::MONO, ramp(), RenderMode::Realtime);
+    let card = FakeCard::new();
+    card.refuse_to_open(ErrorKind::PermissionDenied);
+    let (renderer, _graph) = build_graph(ChannelMap::MONO, ramp_signal(), RenderMode::Realtime);
     let config = StreamConfig {
         buffer_size: Some(Samples::new(64)),
-        ..config(2)
+        ..stream_config(2)
     };
-    let routing = Routing::straight(speaker(), ChannelCount::MONO);
-    let refused = Output::open(&fake.device(), config, routing, renderer).unwrap_err();
+    let routing = Routing::straight(speaker_key(), ChannelCount::MONO);
+    let refused = Output::open(&card.to_device(), config, routing, renderer).unwrap_err();
     let OpenErrorKind::Device(error) = refused.kind() else {
         panic!("{refused:?}");
     };
     assert_eq!(error.kind(), DeviceErrorKind::PermissionDenied);
-    assert_eq!(fake.asked().len(), 2);
+    assert_eq!(card.asked_configs().len(), 2);
 }
 
 #[test]
 fn an_error_says_what_cpal_says() {
-    let fake = Fake::new();
-    let output = open(&fake, 64);
+    let card = FakeCard::new();
+    let output = open(&card, 64);
     let reported = |error| {
-        fake.error(error);
+        card.call_error(error);
         match output.next_event() {
             Some(Event::Lost(error) | Event::Notice(error)) => error,
             other => panic!("{other:?}"),
@@ -272,33 +299,33 @@ fn an_error_says_what_cpal_says() {
 
 #[test]
 fn a_device_that_is_gone_can_still_be_printed() {
-    let fake = Fake::new();
-    assert_eq!(fake.device().to_string(), "Fake");
-    fake.forget_name();
-    assert_eq!(fake.device().to_string(), "unknown device");
+    let card = FakeCard::new();
+    assert_eq!(card.to_device().to_string(), "Fake");
+    card.forget_name();
+    assert_eq!(card.to_device().to_string(), "unknown device");
 }
 
 #[test]
 fn a_device_keeps_the_id_it_was_found_with() {
-    let fake = Fake::new();
-    assert_eq!(fake.device().id(), None);
-    fake.set_id("speakers");
-    let device = fake.device();
-    fake.set_id("headphones");
+    let card = FakeCard::new();
+    assert_eq!(card.to_device().id(), None);
+    card.set_id("speakers");
+    let device = card.to_device();
+    card.set_id("headphones");
     // As the default device of Windows does, once the user has chosen another default.
     assert_eq!(device.id(), Some(&DeviceId::new("custom:speakers")));
-    assert_ne!(device, fake.device());
+    assert_ne!(device, card.to_device());
 }
 
 #[test]
 fn the_capabilities_are_those_of_the_direction() {
-    let fake = Fake::new();
+    let card = FakeCard::new();
     let supported = vec![range(1, 44_100, 48_000, CpalFormat::I16)];
-    fake.support(default(1, 48_000, CpalFormat::I16), supported);
-    fake.only_record();
-    let input = fake.device().input_capabilities().unwrap();
+    card.set_configs(default_config(1, 48_000, CpalFormat::I16), supported);
+    card.only_record();
+    let input = card.to_device().input_capabilities().unwrap();
     assert_eq!(input.channels, [ChannelCount::MONO]);
     assert_eq!(input.sample_rates.len(), 2);
-    let error = fake.device().output_capabilities().unwrap_err();
+    let error = card.to_device().output_capabilities().unwrap_err();
     assert_eq!(error.kind(), DeviceErrorKind::UnsupportedConfig);
 }

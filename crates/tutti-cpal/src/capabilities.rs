@@ -1,5 +1,5 @@
 use crate::Device;
-use crate::error::device_error;
+use crate::error::to_device_error;
 use crate::format;
 use cpal::traits::DeviceTrait;
 use cpal::{SupportedBufferSize, SupportedStreamConfigRange};
@@ -55,8 +55,8 @@ impl Device {
     ///
     /// Returns an error if the device is gone, is in use, or cannot play.
     pub fn output_capabilities(&self) -> Result<Capabilities, DeviceError> {
-        let configs = self.for_output().supported_output_configs();
-        Capabilities::new(&configs.map_err(device_error)?.collect::<Vec<_>>())
+        let configs = self.cpal_output_device().supported_output_configs();
+        Capabilities::new(&configs.map_err(to_device_error)?.collect::<Vec<_>>())
     }
 
     /// Returns what the device can record with.
@@ -67,8 +67,8 @@ impl Device {
     ///
     /// Returns an error if the device is gone, is in use, or cannot record.
     pub fn input_capabilities(&self) -> Result<Capabilities, DeviceError> {
-        let configs = self.for_input().supported_input_configs();
-        Capabilities::new(&configs.map_err(device_error)?.collect::<Vec<_>>())
+        let configs = self.cpal_input_device().supported_input_configs();
+        Capabilities::new(&configs.map_err(to_device_error)?.collect::<Vec<_>>())
     }
 }
 

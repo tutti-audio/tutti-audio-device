@@ -27,14 +27,14 @@ use tutti_graph::NodeKey;
 /// ```
 #[derive(Clone, Debug, Default)]
 pub struct Routing {
-    connections: Vec<Connection>,
+    connections: Vec<ChannelConnection>,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Connection {
+pub(crate) struct ChannelConnection {
     pub(crate) key: NodeKey,
-    pub(crate) from: usize,
-    pub(crate) to: u16,
+    pub(crate) graph_channel: usize,
+    pub(crate) device_channel: u16,
 }
 
 impl Routing {
@@ -122,9 +122,9 @@ impl Routing {
     /// ```
     #[must_use]
     pub fn by_speaker(key: NodeKey, channels: ChannelMap, device: ChannelMap) -> Option<Self> {
-        let places = match_channels(channels, device)?;
+        let pairs = find_device_channels(channels, device)?;
         let connect = |routing: Self, (from, to)| routing.connect(key, from, to);
-        Some(places.into_iter().fold(Self::new(), connect))
+        Some(pairs.into_iter().fold(Self::new(), connect))
     }
 
     /// Also plays channel `from` of graph output `key` on device channel `to`.
@@ -146,24 +146,27 @@ impl Routing {
     /// ```
     #[must_use]
     pub fn connect(mut self, key: NodeKey, from: u16, to: u16) -> Self {
-        self.connections.push(Connection {
+        self.connections.push(ChannelConnection {
             key,
-            from: usize::from(from),
-            to,
+            graph_channel: usize::from(from),
+            device_channel: to,
         });
         self
     }
 
     /// The connections, once each names a device channel of a stream of `channels` and no
     /// two name one.
-    pub(crate) fn resolve(&self, channels: ChannelCount) -> Result<Vec<Connection>, OpenErrorKind> {
-        let mut taken = vec![false; channels.count()];
+    pub(crate) fn resolve(
+        &self,
+        channels: ChannelCount,
+    ) -> Result<Vec<ChannelConnection>, OpenErrorKind> {
+        let mut is_taken = vec![false; channels.count()];
         for connection in &self.connections {
-            let channel = connection.to;
-            let Some(taken) = taken.get_mut(usize::from(channel)) else {
+            let channel = connection.device_channel;
+            let Some(is_taken) = is_taken.get_mut(usize::from(channel)) else {
                 return Err(OpenErrorKind::Channel { channel, channels });
             };
-            if std::mem::replace(taken, true) {
+            if std::mem::replace(is_taken, true) {
                 return Err(OpenErrorKind::Twice(channel));
             }
         }
@@ -172,16 +175,24 @@ impl Routing {
 }
 
 /// Returns the channel of `device` for each of `channels`, or `None` if it has no place for one.
-fn match_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
-    let count = u16::from(channels.channels());
-    let width = u16::from(device.channels());
-    let (Some(from), Some(to)) = (speaker_names(&channels), speaker_names(&device)) else {
+fn find_device_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
+    let channel_count = u16::from(channels.channels());
+    let device_channel_count = u16::from(device.channels());
+    let (Some(speakers), Some(device_speakers)) =
+        (find_speakers(&channels), find_speakers(&device))
+    else {
         if channels == ChannelMap::MONO {
-            return (width > 0).then(|| (0..width.min(2)).map(|to| (0, to)).collect());
+            return (device_channel_count > 0)
+                .then(|| (0..device_channel_count.min(2)).map(|to| (0, to)).collect());
         }
-        return (count <= width).then(|| (0..count).map(|channel| (channel, channel)).collect());
+        return (channel_count <= device_channel_count).then(|| {
+            (0..channel_count)
+                .map(|channel| (channel, channel))
+                .collect()
+        });
     };
-    let find_index = |speaker| Some(to.iter().position(|&other| other == speaker)? as u16);
+    let find_index =
+        |speaker| Some(device_speakers.iter().position(|&other| other == speaker)? as u16);
     if channels == ChannelMap::MONO {
         let front = [Speaker::FrontLeft, Speaker::FrontRight].map(find_index);
         if let [Some(left), Some(right)] = front {
@@ -189,18 +200,18 @@ fn match_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, 
         }
         return Some(vec![(0, find_index(Speaker::FrontCenter)?)]);
     }
-    let place = |&speaker: &Speaker| {
+    let to_device_index = |&speaker: &Speaker| {
         let other = speaker.counterpart();
-        let other = other.filter(|other| !from.contains(other));
+        let other = other.filter(|other| !speakers.contains(other));
         find_index(speaker).or_else(|| find_index(other?))
     };
-    let places: Option<Vec<_>> = from.iter().map(place).collect();
-    Some((0..).zip(places?).collect())
+    let indices: Option<Vec<_>> = speakers.iter().map(to_device_index).collect();
+    Some((0..).zip(indices?).collect())
 }
 
 /// Returns the speakers of `channels`, or `None` if one is not a speaker with a name. Several can
 /// be unassigned, so that is no name to find a channel by.
-fn speaker_names(channels: &ChannelMap) -> Option<&[Speaker]> {
+fn find_speakers(channels: &ChannelMap) -> Option<&[Speaker]> {
     match channels {
         ChannelMap::Speakers(speakers) if speakers.is_fully_named() => {
             let speakers = speakers.as_slice();
@@ -228,9 +239,9 @@ mod tests {
     }
 
     /// The device channel of each channel.
-    fn found(channels: ChannelMap, device: ChannelMap) -> Option<Vec<u16>> {
+    fn find_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<u16>> {
         Some(
-            match_channels(channels, device)?
+            find_device_channels(channels, device)?
                 .into_iter()
                 .map(|(_, to)| to)
                 .collect(),
@@ -249,18 +260,21 @@ mod tests {
             FrontCenter,
             LowFrequency,
         ]);
-        assert_eq!(found(surround, surround), Some(vec![0, 1, 2, 3, 4, 5]));
-        assert_eq!(found(surround, alsa), Some(vec![0, 1, 4, 5, 2, 3]));
-        assert_eq!(found(quad, surround), Some(vec![0, 1, 4, 5]));
-        assert_eq!(found(quad, alsa), Some(vec![0, 1, 2, 3]));
+        assert_eq!(
+            find_channels(surround, surround),
+            Some(vec![0, 1, 2, 3, 4, 5])
+        );
+        assert_eq!(find_channels(surround, alsa), Some(vec![0, 1, 4, 5, 2, 3]));
+        assert_eq!(find_channels(quad, surround), Some(vec![0, 1, 4, 5]));
+        assert_eq!(find_channels(quad, alsa), Some(vec![0, 1, 2, 3]));
         let swapped = speakers([FrontRight, FrontLeft]);
-        assert_eq!(found(swapped, ChannelMap::STEREO), Some(vec![1, 0]));
+        assert_eq!(find_channels(swapped, ChannelMap::STEREO), Some(vec![1, 0]));
     }
 
     #[test]
     fn two_pairs_do_not_share_a_speaker() {
         let eight = SoundSystem::Surround71.into();
-        assert_eq!(found(eight, SoundSystem::Surround51.into()), None);
+        assert_eq!(find_channels(eight, SoundSystem::Surround51.into()), None);
         let windows = speakers([
             FrontLeft,
             FrontRight,
@@ -271,34 +285,52 @@ mod tests {
             SideLeft,
             SideRight,
         ]);
-        assert_eq!(found(eight, windows), Some(vec![0, 1, 2, 3, 6, 7, 4, 5]));
+        assert_eq!(
+            find_channels(eight, windows),
+            Some(vec![0, 1, 2, 3, 6, 7, 4, 5])
+        );
     }
 
     #[test]
     fn a_missing_speaker_gives_nothing_even_with_enough_channels() {
         let quad = SoundSystem::Quad.into();
         let around = speakers([FrontLeft, FrontRight, FrontCenter, BackCenter]);
-        assert_eq!(found(around, quad), None);
-        assert_eq!(found(ChannelMap::STEREO, ChannelMap::MONO), None);
+        assert_eq!(find_channels(around, quad), None);
+        assert_eq!(find_channels(ChannelMap::STEREO, ChannelMap::MONO), None);
     }
 
     #[test]
     fn mono_plays_on_both_front_speakers() {
         let centre_first = speakers([FrontCenter, FrontLeft, FrontRight]);
-        assert_eq!(found(ChannelMap::MONO, centre_first), Some(vec![1, 2]));
-        assert_eq!(found(ChannelMap::MONO, ChannelMap::MONO), Some(vec![0]));
-        assert_eq!(found(ChannelMap::MONO, numbered(1)), Some(vec![0]));
-        assert_eq!(found(ChannelMap::MONO, numbered(8)), Some(vec![0, 1]));
-        assert_eq!(found(ChannelMap::MONO, numbered(0)), None);
+        assert_eq!(
+            find_channels(ChannelMap::MONO, centre_first),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            find_channels(ChannelMap::MONO, ChannelMap::MONO),
+            Some(vec![0])
+        );
+        assert_eq!(find_channels(ChannelMap::MONO, numbered(1)), Some(vec![0]));
+        assert_eq!(
+            find_channels(ChannelMap::MONO, numbered(8)),
+            Some(vec![0, 1])
+        );
+        assert_eq!(find_channels(ChannelMap::MONO, numbered(0)), None);
     }
 
     #[test]
     fn numbered_channels_play_in_order() {
         let surround = SoundSystem::Surround51.into();
-        assert_eq!(found(numbered(3), surround), Some(vec![0, 1, 2]));
-        assert_eq!(found(surround, numbered(8)), Some(vec![0, 1, 2, 3, 4, 5]));
-        assert_eq!(found(surround, numbered(4)), None);
-        assert_eq!(found(numbered(4), numbered(4)), Some(vec![0, 1, 2, 3]));
+        assert_eq!(find_channels(numbered(3), surround), Some(vec![0, 1, 2]));
+        assert_eq!(
+            find_channels(surround, numbered(8)),
+            Some(vec![0, 1, 2, 3, 4, 5])
+        );
+        assert_eq!(find_channels(surround, numbered(4)), None);
+        assert_eq!(
+            find_channels(numbered(4), numbered(4)),
+            Some(vec![0, 1, 2, 3])
+        );
     }
 
     #[test]
@@ -308,11 +340,20 @@ mod tests {
         );
         let unknown = speakers([FrontRight, Speaker::Unknown(40)]);
         let surround = SoundSystem::Surround51.into();
-        assert_eq!(found(unassigned, unassigned), Some(vec![0, 1, 2, 3]));
-        assert_eq!(found(unassigned, surround), Some(vec![0, 1, 2, 3]));
-        assert_eq!(found(ChannelMap::STEREO, unassigned), Some(vec![0, 1]));
-        assert_eq!(found(ChannelMap::MONO, unassigned), Some(vec![0, 1]));
-        assert_eq!(found(unknown, surround), Some(vec![0, 1]));
-        assert_eq!(found(ChannelMap::STEREO, unknown), Some(vec![0, 1]));
+        assert_eq!(
+            find_channels(unassigned, unassigned),
+            Some(vec![0, 1, 2, 3])
+        );
+        assert_eq!(find_channels(unassigned, surround), Some(vec![0, 1, 2, 3]));
+        assert_eq!(
+            find_channels(ChannelMap::STEREO, unassigned),
+            Some(vec![0, 1])
+        );
+        assert_eq!(
+            find_channels(ChannelMap::MONO, unassigned),
+            Some(vec![0, 1])
+        );
+        assert_eq!(find_channels(unknown, surround), Some(vec![0, 1]));
+        assert_eq!(find_channels(ChannelMap::STEREO, unknown), Some(vec![0, 1]));
     }
 }
