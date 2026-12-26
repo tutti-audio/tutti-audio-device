@@ -4,7 +4,7 @@ use crate::DeviceError;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, OnceLock, Weak};
-use tutti_rt_metrics::SharedCounter;
+use tutti_rt_metrics::{SharedCounter, SharedCounterWriter, shared_counter};
 use tutti_rt_notify::Notifier;
 
 /// The notices kept until the app reads them.
@@ -67,6 +67,8 @@ pub enum Event {
 pub struct Reporter {
     lost: SyncSender<DeviceError>,
     notices: SyncSender<DeviceError>,
+    dropouts: SharedCounterWriter<u64>,
+    events_lost: SharedCounterWriter<u64>,
     shared: Shared,
     /// Dropped with the last of the backend's callbacks.
     _open: Arc<Open>,
@@ -82,12 +84,10 @@ impl Drop for Open {
     }
 }
 
-/// The counts and the flag both sides read.
+/// What both sides use.
 #[derive(Clone)]
 struct Shared {
     panicked: Arc<AtomicBool>,
-    dropouts: SharedCounter<u64>,
-    events_lost: SharedCounter<u64>,
     notifier: Arc<OnceLock<Notifier>>,
 }
 
@@ -95,6 +95,8 @@ struct Shared {
 pub(crate) struct Events {
     lost: Receiver<DeviceError>,
     notices: Receiver<DeviceError>,
+    dropouts: SharedCounter<u64>,
+    events_lost: SharedCounter<u64>,
     shared: Shared,
     open: Weak<Open>,
 }
@@ -103,22 +105,26 @@ pub(crate) fn channel() -> (Reporter, Events) {
     // A slot of its own for the loss, so that notices cannot crowd it out.
     let (lost_sender, lost) = sync_channel(1);
     let (notice_sender, notices) = sync_channel(NOTICES);
+    let (dropouts_writer, dropouts) = shared_counter();
+    let (events_lost_writer, events_lost) = shared_counter();
     let shared = Shared {
         panicked: Arc::new(AtomicBool::new(false)),
-        dropouts: SharedCounter::new(),
-        events_lost: SharedCounter::new(),
         notifier: Arc::new(OnceLock::new()),
     };
     let open = Arc::new(Open(shared.clone()));
     let events = Events {
         lost,
         notices,
+        dropouts,
+        events_lost,
         shared: shared.clone(),
         open: Arc::downgrade(&open),
     };
     let report = Reporter {
         lost: lost_sender,
         notices: notice_sender,
+        dropouts: dropouts_writer,
+        events_lost: events_lost_writer,
         shared,
         _open: open,
     };
@@ -144,14 +150,14 @@ impl Reporter {
             &self.notices
         };
         if queue.try_send(error).is_err() {
-            self.shared.events_lost.add(1);
+            self.events_lost.add(1);
         }
         self.shared.notify();
     }
 
     /// Counts a glitch: the device needed sound, or room for it, that was not there in time.
     pub fn dropout(&self) {
-        self.shared.dropouts.add(1);
+        self.dropouts.add(1);
     }
 
     /// The callback panicked.
@@ -209,10 +215,10 @@ impl Events {
     }
 
     pub(crate) fn dropouts(&self) -> u64 {
-        self.shared.dropouts.get()
+        self.dropouts.get()
     }
 
     pub(crate) fn events_lost(&self) -> u64 {
-        self.shared.events_lost.get()
+        self.events_lost.get()
     }
 }
