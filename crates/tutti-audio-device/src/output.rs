@@ -87,6 +87,7 @@ pub struct Output<F: Float> {
     events: Events,
     fade: FadeControl,
     latency_offset: Seconds,
+    config: StreamConfig,
 }
 
 impl<F: Float> core::fmt::Debug for Output<F> {
@@ -265,7 +266,16 @@ impl<F: Float> Output<F> {
             events,
             fade: fade_control,
             latency_offset: Seconds::new(0.0),
+            config,
         })
+    }
+
+    /// Returns the settings that the device was opened with.
+    ///
+    /// They are those given to `open`, without the buffer size if the device refused it.
+    #[must_use]
+    pub const fn config(&self) -> StreamConfig {
+        self.config
     }
 
     /// Returns the counts and timings of the stream so far.

@@ -1,7 +1,7 @@
 //! A device for tests.
 
 use crate::{
-    DeviceError, DeviceErrorKind, InputCallback, InputDevice, InputTime, OutputCallback,
+    DeviceError, DeviceErrorKind, DeviceId, InputCallback, InputDevice, InputTime, OutputCallback,
     OutputDevice, OutputTime, Reporter, Stream, StreamConfig,
 };
 use core::fmt;
@@ -127,6 +127,12 @@ impl TestDevice {
         }))
     }
 
+    /// Returns its id, which is its name.
+    #[must_use]
+    pub fn id(&self) -> DeviceId {
+        DeviceId::new(self.0.name.clone())
+    }
+
     /// Sets the channels that the device has.
     #[must_use]
     pub fn with_channels(self, channels: ChannelMap) -> Self {
@@ -147,7 +153,8 @@ impl TestDevice {
         self
     }
 
-    /// Sets how long sound takes from the program to the ear, or from the microphone to the program.
+    /// Sets how long sound takes from the program to the ear, or from the microphone to the
+    /// program.
     ///
     /// It is zero at first.
     #[must_use]
@@ -226,7 +233,8 @@ impl TestDevice {
         self.state().open_error = error.into();
     }
 
-    /// Refuses to play or to record with an error of this kind from now on, or no longer with `None`.
+    /// Refuses to play or to record with an error of this kind from now on, or no longer with
+    /// `None`.
     pub fn refuse_to_play(&self, error: impl Into<Option<DeviceErrorKind>>) {
         self.state().play_error = error.into();
     }
@@ -262,7 +270,8 @@ impl TestDevice {
         self.state().keeps_callbacks = true;
     }
 
-    /// Drops the callbacks, also those of streams that are open, as a system that ends without a word.
+    /// Drops the callbacks, also those of streams that are open, as a system that ends without a
+    /// word.
     ///
     /// It ends [`keep_callbacks`](Self::keep_callbacks).
     pub fn drop_callbacks(&self) {
@@ -379,6 +388,10 @@ impl fmt::Display for TestDevice {
 }
 
 impl OutputDevice for TestDevice {
+    fn output_id(&self) -> Option<DeviceId> {
+        Some(self.id())
+    }
+
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         self.config(sample_rate)
     }
@@ -404,6 +417,10 @@ impl OutputDevice for TestDevice {
 }
 
 impl InputDevice for TestDevice {
+    fn input_id(&self) -> Option<DeviceId> {
+        Some(self.id())
+    }
+
     fn input_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         self.config(sample_rate)
     }

@@ -1,0 +1,434 @@
+//! A graph that plays on whichever device there is.
+
+use crate::connection::{
+    self, Connection, DeviceStream, FoundDevice, OpenFailure, OpenResult, Shared, lock,
+};
+use crate::{
+    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, OpenDevice, Output,
+    OutputDevice, Routing, Status, StopError, StreamConfig,
+};
+use core::fmt;
+use std::sync::{Arc, Mutex};
+use tutti_buffers::{ChannelCount, ChannelMap};
+use tutti_graph::{Float, Frame, NodeKey, Renderer, Samples, Seconds};
+use web_time::Instant;
+
+/// An output of a graph that an [`OutputConnection`] can play.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct GraphOutput {
+    /// The key it was added to the graph with.
+    pub key: NodeKey,
+    /// Its channels.
+    pub channels: ChannelMap,
+}
+
+impl GraphOutput {
+    /// Creates one from the key and the channels that the output was added to the graph with.
+    #[must_use]
+    pub const fn new(key: NodeKey, channels: ChannelMap) -> Self {
+        Self { key, channels }
+    }
+}
+
+/// An audio graph that keeps playing while devices come and go.
+///
+/// An [`Output`] is one open device. An `OutputConnection` opens one, notices when it is gone,
+/// opens the next, and changes to a better one when it is plugged in. The graph goes on from the
+/// frame where it was, and the sound fades out and in, so that nothing clicks.
+///
+/// Three things decide what it does:
+///
+/// * A function gives the devices there are now, the best first. The first one that opens plays.
+///   List all of them that may be used, also those behind the best.
+/// * A [`ConnectionConfig`] says how to open them.
+/// * The [`GraphOutput`]s say what to play, the best first. The first one plays whose channels the
+///   device has. A graph can have a surround output and a stereo one that way.
+///
+/// It has no thread of its own: call [`poll`](Self::poll) on one, as the example does. The rest of
+/// the program reads the time through a [`clock`](Self::clock).
+///
+/// # Examples
+///
+/// Playing on `devices` until the program ends:
+///
+/// ```no_run
+/// use std::thread;
+/// use tutti_audio_device::tutti_graph::Renderer;
+/// use tutti_audio_device::web_time::Instant;
+/// use tutti_audio_device::{ConnectionConfig, GraphOutput, OutputConnection, OutputDevice};
+///
+/// fn play<D: OutputDevice + 'static>(
+///     renderer: Renderer<f32>,
+///     speakers: GraphOutput,
+///     devices: impl FnMut() -> Vec<D> + Send + 'static,
+/// ) {
+///     let config = ConnectionConfig::new();
+///     let mut connection = OutputConnection::new(renderer, [speakers], config, devices);
+///     while let Some(next) = connection.poll(Instant::now()) {
+///         while let Some(event) = connection.next_event() {
+///             println!("{event:?}");
+///         }
+///         thread::park_timeout(next.saturating_duration_since(Instant::now()));
+///     }
+/// }
+/// ```
+///
+/// # Which device plays
+///
+/// The function is called every two seconds, and when a device is lost or is to be tried again.
+/// * If a device does not open, for example because another program uses it, the next one plays. It
+///   is not tried again while that one plays, since each try interrupts the sound, but when it was
+///   gone and is back, or after [`reopen`](Self::reopen).
+/// * A device that is lost after it worked is opened again at once, for example after its settings
+///   changed. If that fails and another one plays, it gets one more try, for it may be back so soon
+///   that the list never was without it. If it opens but is lost again within eight seconds, it is
+///   tried later, and after the third time only when no other one plays.
+/// * If none opens, each is tried again after 1, 2, 4 and then every 8 seconds, and a new device at
+///   once.
+/// * A device that plays goes on if it is no longer in the list, until the system says that it is
+///   gone, and no other one replaces it meanwhile. Some systems do not list a device that is in
+///   use.
+///
+/// Devices are compared by their [`output_id`](OutputDevice::output_id), or by their names and
+/// their order if they have none.
+pub struct OutputConnection<F: Float> {
+    connection: Connection<Output<F>>,
+}
+
+impl<F: Float + rubato::Sample> OutputConnection<F> {
+    /// Creates a connection that opens its first device at the first [`poll`](Self::poll).
+    ///
+    /// `find_devices` is called on the thread that polls, which it may block. It must not panic.
+    #[must_use]
+    pub fn new<D, I>(
+        renderer: Renderer<F>,
+        graph_outputs: impl IntoIterator<Item = GraphOutput>,
+        config: ConnectionConfig,
+        mut find_devices: impl FnMut() -> I + Send + 'static,
+    ) -> Self
+    where
+        D: OutputDevice + 'static,
+        I: IntoIterator<Item = D>,
+    {
+        let outputs: Arc<[GraphOutput]> = graph_outputs.into_iter().collect();
+        let find_devices = move || {
+            let found = |device: D| {
+                let outputs = Arc::clone(&outputs);
+                FoundDevice {
+                    id: device.output_id(),
+                    name: device.to_string(),
+                    open: Box::new(move |renderer, config: &ConnectionConfig| {
+                        open(&device, renderer, &outputs, config)
+                    }),
+                }
+            };
+            find_devices().into_iter().map(found).collect()
+        };
+        Self {
+            connection: Connection::new(renderer, config, Box::new(find_devices)),
+        }
+    }
+}
+
+impl<F: Float> OutputConnection<F> {
+    /// Does what there is to do at `now`, and returns when to call it again. Returns `None` after
+    /// it has reported that the connection [ended](ConnectionEvent::Ended).
+    ///
+    /// It can be called earlier. Read the [events](Self::next_event) after each call.
+    ///
+    /// Opening and closing a device blocks, on some systems for seconds, so do not call it on the
+    /// thread of the user interface.
+    #[must_use = "it says when to poll again"]
+    pub fn poll(&mut self, now: Instant) -> Option<Instant> {
+        self.connection.poll(now)
+    }
+
+    /// Returns the next thing that happened, or `None` if there is nothing to read.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::{ConnectionEvent, OutputConnection};
+    ///
+    /// fn report(connection: &mut OutputConnection<f32>) {
+    ///     while let Some(event) = connection.next_event() {
+    ///         match event {
+    ///             ConnectionEvent::Opened(device) => println!("playing on {}", device.name),
+    ///             ConnectionEvent::Lost(error) => println!("no sound: {error}"),
+    ///             _ => {}
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    #[must_use]
+    pub fn next_event(&mut self) -> Option<ConnectionEvent> {
+        self.connection.next_event()
+    }
+
+    /// Returns the device that is open.
+    #[must_use]
+    pub const fn device(&self) -> Option<&OpenDevice> {
+        self.connection.device()
+    }
+
+    /// Returns a clock that says which frame is heard when. It goes on when the device changes.
+    #[must_use]
+    pub fn clock(&self) -> OutputClock
+    where
+        F: 'static,
+    {
+        OutputClock(Arc::clone(self.connection.shared()) as Arc<dyn ReadOutput>)
+    }
+
+    /// Changes the configuration, and opens the device again with it if it has to.
+    ///
+    /// Another [delay offset](ConnectionConfig::latency_offset) holds at once. For anything else it
+    /// does what [`reopen`](Self::reopen) does.
+    pub fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
+        self.connection.set_config(config, now);
+    }
+
+    /// Opens the best device again, also if it is the one that plays or one that did not open.
+    ///
+    /// Call it when the user asks for it, or chose another device: the function that finds the
+    /// devices is then asked at once. The sound fades out from `now` on, and the calls of
+    /// [`poll`](Self::poll) that come next do the rest. A device that was opened and does not play
+    /// yet is closed in this call.
+    pub fn reopen(&mut self, now: Instant) {
+        self.connection.reopen(now);
+    }
+
+    /// Fades the sound out, closes the device and returns the renderer.
+    ///
+    /// It blocks until the last of the sound was heard, for up to half a second, and while the
+    /// device closes. Dropping the connection does not fade.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Output::stop`]. After [`ConnectionEvent::Ended`], the reason it ended.
+    pub fn stop(self) -> Result<Renderer<F>, StopError> {
+        self.connection.stop()
+    }
+}
+
+impl<F: Float> fmt::Debug for OutputConnection<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputConnection")
+            .field("device", &self.device())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens `device` for the first of `outputs` that it can play.
+fn open<F: Float + rubato::Sample>(
+    device: &impl OutputDevice,
+    renderer: Renderer<F>,
+    outputs: &[GraphOutput],
+    config: &ConnectionConfig,
+) -> OpenResult<Output<F>> {
+    let graph = renderer.config().sample_rate();
+    let chosen = device
+        .output_config(Some(graph))
+        .map_err(ConnectionError::from)
+        .and_then(|mut stream| {
+            config.check_rate(&stream, graph)?;
+            config.set_buffer_size(&mut stream, graph);
+            let routing = choose_routing(outputs, config, &mut stream)?;
+            Ok((stream, routing))
+        });
+    let (stream, routing) = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => return Err(OpenFailure::new(error, renderer)),
+    };
+    match Output::open_resampled(device, stream, routing, renderer) {
+        Ok(output) => {
+            let stream = output.config();
+            Ok((output, stream))
+        }
+        Err(refused) => {
+            let error = connection::to_connection_error(refused.kind());
+            Err(OpenFailure::new(error, refused.into_inner()))
+        }
+    }
+}
+
+/// Returns what plays where. A stream gets more channels if ones that it does not have are chosen.
+fn choose_routing(
+    outputs: &[GraphOutput],
+    config: &ConnectionConfig,
+    stream: &mut StreamConfig,
+) -> Result<Routing, ConnectionError> {
+    let routing = if let Some(chosen) = &config.channels {
+        connection::ensure_channels(stream, chosen);
+        let output = outputs
+            .iter()
+            .find(|output| output.channels.channels().count() == chosen.len());
+        output.map(|output| Routing::to_channels(output.key, chosen))
+    } else {
+        let mut routings = outputs
+            .iter()
+            .filter_map(|output| Routing::by_speaker(output.key, output.channels, stream.channels));
+        routings.next()
+    };
+    routing.ok_or_else(|| {
+        let chosen = config.channels.as_ref();
+        ConnectionError::Channels {
+            device: chosen.map_or(stream.channels.channels(), |chosen| {
+                connection::channel_count(chosen)
+            }),
+            graph: outputs
+                .first()
+                .map_or(ChannelCount::from_count(0), |output| {
+                    output.channels.channels()
+                }),
+        }
+    })
+}
+
+impl<F: Float> DeviceStream for Output<F> {
+    type GraphEnd = Renderer<F>;
+
+    fn play(&self) -> Result<(), DeviceError> {
+        Self::play(self)
+    }
+
+    fn stop(self) -> Result<Renderer<F>, StopError> {
+        Self::stop(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        Self::is_closed(self)
+    }
+
+    fn next_event(&self) -> Option<Event> {
+        Self::next_event(self)
+    }
+
+    fn callbacks(&self) -> u64 {
+        self.status().callbacks
+    }
+
+    fn fade_out(&self) {
+        Self::fade_out(self);
+    }
+
+    fn is_silent(&self) -> bool {
+        Self::is_silent(self)
+    }
+
+    fn set_latency_offset(&mut self, offset: Seconds) {
+        Self::set_latency_offset(self, offset);
+    }
+
+    fn resume_frame(renderer: &Renderer<F>) -> u64 {
+        renderer.frames_rendered()
+    }
+
+    fn next_frame(&self) -> u64 {
+        // Not `next_frame`: a graph that has nothing to play yet can go on from an earlier one.
+        self.status().rendered.get()
+    }
+}
+
+/// What a clock reads, whatever the float of the graph.
+trait ReadOutput: Send + Sync {
+    /// The status of the device that is open, or the frame to go on with if there is none.
+    fn read(&self) -> Result<Status, u64>;
+}
+
+impl<F: Float> ReadOutput for Mutex<Shared<Output<F>>> {
+    fn read(&self) -> Result<Status, u64> {
+        let shared = lock(self);
+        shared
+            .stream
+            .as_ref()
+            .map(Output::status)
+            .ok_or(shared.next_frame)
+    }
+}
+
+/// Says which frame of a graph is heard when, whichever device an [`OutputConnection`] plays on.
+///
+/// It comes from [`OutputConnection::clock`]. All clones are one clock. A clock can be read on any
+/// thread but the audio thread, and does not keep the device open.
+///
+/// The frames are the graph's, and the numbers go on from one device to the next. What they mean in
+/// a song, such as beats, is not its business.
+///
+/// # Examples
+///
+/// The frame that is heard now, for a cursor on the screen:
+///
+/// ```no_run
+/// use tutti_audio_device::OutputClock;
+/// use tutti_audio_device::tutti_graph::Frame;
+/// use tutti_audio_device::web_time::Instant;
+///
+/// fn cursor(clock: &OutputClock) -> Frame {
+///     // Without a device the song stands still.
+///     clock.frame_at(Instant::now()).unwrap_or_else(|| clock.rendered())
+/// }
+/// ```
+#[derive(Clone)]
+pub struct OutputClock(Arc<dyn ReadOutput>);
+
+impl OutputClock {
+    /// Returns the counts and timings of the device that is open, or `None` if none is.
+    ///
+    /// The counts begin again with each device.
+    #[must_use]
+    pub fn status(&self) -> Option<Status> {
+        self.0.read().ok()
+    }
+
+    /// Returns the first frame that is not rendered yet.
+    #[must_use]
+    pub fn rendered(&self) -> Frame {
+        self.0
+            .read()
+            .map_or_else(Frame::new, |status| status.rendered)
+    }
+
+    /// Returns the first frame at which a change sent now can still take effect. See
+    /// [`Status::earliest_frame`].
+    ///
+    /// Without a device nothing is rendered in the meantime, so only `graph_latency` is added. The
+    /// frame is therefore a little earlier after a device was closed than before.
+    #[must_use]
+    pub fn earliest_frame(&self, graph_latency: Samples) -> Frame {
+        match self.0.read() {
+            Ok(status) => status.earliest_frame(graph_latency),
+            Err(frames) => Frame::new(frames.saturating_add(graph_latency.get() as u64)),
+        }
+    }
+
+    /// Returns when `frame` is heard, or `None` if no device says so. See [`Status::instant_of`].
+    #[must_use]
+    pub fn instant_of(&self, frame: Frame) -> Option<Instant> {
+        self.status()?.instant_of(frame)
+    }
+
+    /// Returns the frame that is heard at `at`, or `None` if no device says so. See
+    /// [`Status::frame_at`].
+    #[must_use]
+    pub fn frame_at(&self, at: Instant) -> Option<Frame> {
+        self.status()?.frame_at(at)
+    }
+}
+
+impl fmt::Debug for OutputClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OutputClock")
+            .field("rendered", &self.rendered())
+            .finish_non_exhaustive()
+    }
+}
+
+const _: () = {
+    const fn is_send<T: Send>() {}
+    const fn is_sync<T: Sync>() {}
+    is_send::<OutputConnection<f32>>();
+    is_send::<OutputClock>();
+    is_sync::<OutputClock>();
+};

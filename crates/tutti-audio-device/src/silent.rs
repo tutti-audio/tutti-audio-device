@@ -1,8 +1,8 @@
 //! A device that plays nowhere.
 
 use crate::{
-    DeviceError, DeviceErrorKind, OutputCallback, OutputDevice, OutputTime, Reporter, Stream,
-    StreamConfig,
+    DeviceError, DeviceErrorKind, DeviceId, OutputCallback, OutputDevice, OutputTime, Reporter,
+    Stream, StreamConfig,
 };
 use core::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -28,9 +28,9 @@ const MAX_BEHIND: Duration = Duration::from_millis(100);
 /// Use it on a computer without a sound card, such as a server, or while the user has none plugged
 /// in: the graph runs as with a sound card, so its time goes on and meters move.
 ///
-/// It asks for sound on a thread of its own, at the rate that the graph wants (48 kHz if it does not
-/// matter), for two channels and 512 frames at a time. It takes another [`StreamConfig`] too. The
-/// thread has an ordinary priority, and nothing is late if it is late.
+/// It asks for sound on a thread of its own, at the rate that the graph wants (48 kHz if it does
+/// not matter), for two channels and 512 frames at a time. It takes another [`StreamConfig`] too.
+/// The thread has an ordinary priority, and nothing is late if it is late.
 ///
 /// It needs threads, so in a web page it does not open.
 ///
@@ -62,6 +62,10 @@ impl fmt::Display for SilentDevice {
 }
 
 impl OutputDevice for SilentDevice {
+    fn output_id(&self) -> Option<DeviceId> {
+        Some(DeviceId::new("silent"))
+    }
+
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         Ok(StreamConfig {
             channels: ChannelMap::STEREO,

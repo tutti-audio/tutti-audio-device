@@ -9,7 +9,7 @@ into a graph. An audio graph is a set of sound generators and effects wired toge
 
 * Play a graph, also on a device with another sample rate.
 * Feed a microphone or line input into the graph.
-* Find out when a device is gone, and carry on with another one.
+* Keep playing when a device is unplugged, and go to a better one when it is plugged in.
 * Measure the delay and the glitches, and line up what is on screen with what is heard.
 * Run without a sound card, and test without one.
 * Support a new kind of device by implementing two small traits.
@@ -20,26 +20,27 @@ program to start from.
 
 ## Example
 
-This plays on any device until the device is gone, and returns what plays, for the next one:
+This plays on the first of `devices` that opens, and on the next one when it is gone:
 
 ```rust,no_run
-use std::{thread, time::Duration};
+use std::thread;
 use tutti_audio_device::tutti_graph::Renderer;
-use tutti_audio_device::{Event, Output, OutputDevice, Routing};
+use tutti_audio_device::web_time::Instant;
+use tutti_audio_device::{ConnectionConfig, GraphOutput, OutputConnection, OutputDevice};
 
-fn play(
-    device: &impl OutputDevice,
-    routing: Routing,
+fn play<D: OutputDevice + 'static>(
     renderer: Renderer<f32>,
-) -> Result<Renderer<f32>, Box<dyn std::error::Error>> {
-    let config = device.output_config(None)?;
-    let output = Output::open_resampled(device, config, routing, renderer)?;
-    output.play()?;
-    println!("playing on {device}");
-    while !matches!(output.next_event(), Some(Event::Lost(_) | Event::Panicked)) {
-        thread::sleep(Duration::from_millis(100));
+    speakers: GraphOutput,
+    devices: impl FnMut() -> Vec<D> + Send + 'static,
+) {
+    let config = ConnectionConfig::new();
+    let mut connection = OutputConnection::new(renderer, [speakers], config, devices);
+    while let Some(next) = connection.poll(Instant::now()) {
+        while let Some(event) = connection.next_event() {
+            println!("{event:?}");
+        }
+        thread::park_timeout(next.saturating_duration_since(Instant::now()));
     }
-    Ok(output.stop()?)
 }
 ```
 

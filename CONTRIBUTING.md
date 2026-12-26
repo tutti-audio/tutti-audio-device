@@ -2,8 +2,8 @@
 
 ## What belongs here
 
-The callback between a graph and a device. Which device to open, what to do when one goes, and
-the transport are the app's.
+The callback between a graph and a device, and keeping one of the app's devices open. Which devices
+there are to choose from, saving the choice and the transport are the app's.
 
 `tutti-audio-device` has all of it that is the same for every kind of device, and names no audio
 library. `tutti-cpal` has only what cpal does its own way: devices, settings, formats and errors.
