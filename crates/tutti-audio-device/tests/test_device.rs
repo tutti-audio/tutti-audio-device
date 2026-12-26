@@ -209,3 +209,18 @@ fn frames_for_an_inlet_that_is_gone_are_counted_as_dropped() {
     assert!(device.record(&[0.5; 1_000]));
     assert_eq!(input.status().dropped, 1_480);
 }
+
+#[test]
+fn a_loss_the_backend_repeats_is_reported_once() {
+    let device = TestDevice::new("Speakers");
+    let (_graph, output) = play(&device);
+    device.unplug();
+    assert!(matches!(output.next_event(), Some(Event::Lost(_))));
+    device.report(DeviceErrorKind::NotAvailable);
+    assert!(output.next_event().is_none());
+    // Nor is it a second event that found no room.
+    device.report(DeviceErrorKind::NotAvailable);
+    device.report(DeviceErrorKind::Invalidated);
+    assert!(output.next_event().is_none());
+    assert_eq!(output.status().events_lost, 0);
+}

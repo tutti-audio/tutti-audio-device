@@ -45,7 +45,9 @@ pub enum Event {
     /// The stream is over and a new one has to be opened.
     ///
     /// Its device is gone, its configuration no longer holds, or the audio system it belongs to is
-    /// gone. A backend that repeats the error can cause this to be read more than once.
+    /// gone. It is read once for a stream: what a backend reports as lost after that is the same
+    /// loss, and is neither read again nor counted in
+    /// [`Status::events_lost`](crate::Status::events_lost).
     Lost(DeviceError),
     /// The stream goes on, but something changed or went wrong.
     ///
@@ -88,6 +90,8 @@ impl Drop for Open {
 #[derive(Clone)]
 struct Shared {
     panicked: Arc<AtomicBool>,
+    /// The stream has been reported lost.
+    is_lost: Arc<AtomicBool>,
     notifier: Arc<OnceLock<Notifier>>,
 }
 
@@ -109,6 +113,7 @@ pub(crate) fn channel() -> (Reporter, Events) {
     let (events_lost_writer, events_lost) = shared_counter();
     let shared = Shared {
         panicked: Arc::new(AtomicBool::new(false)),
+        is_lost: Arc::new(AtomicBool::new(false)),
         notifier: Arc::new(OnceLock::new()),
     };
     let open = Arc::new(Open(shared.clone()));
@@ -141,14 +146,16 @@ impl Reporter {
     /// Reports `error`, which its [kind](DeviceError::kind) makes a loss or a notice.
     ///
     /// The stream is over if [`DeviceErrorKind::is_loss`](crate::DeviceErrorKind::is_loss) says so.
+    /// Only the first such report is kept.
     /// If nobody has read the earlier reports, this one can be dropped here, which frees its
     /// message on this thread.
     pub fn error(&self, error: DeviceError) {
-        let queue = if error.kind().is_loss() {
-            &self.lost
-        } else {
-            &self.notices
-        };
+        let is_loss = error.kind().is_loss();
+        // Only which report is first matters, and nothing else is published by it.
+        if is_loss && self.shared.is_lost.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let queue = if is_loss { &self.lost } else { &self.notices };
         if queue.try_send(error).is_err() {
             self.events_lost.add(1);
         }

@@ -36,6 +36,8 @@ fn an_error_is_a_loss_a_notice_or_a_counted_dropout() {
             DeviceErrorKind::SystemNotAvailable,
         ),
     ] {
+        // A stream is lost once, so each loss is a stream of its own.
+        let rig = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
         rig.fake.error(Error::new(error));
         assert_eq!(kind(rig.output.next_event()), (true, lost));
     }
