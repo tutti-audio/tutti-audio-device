@@ -203,11 +203,11 @@ fn each_refusal_gives_the_writer_back() {
     };
     let rate = SampleRate::HZ_48000;
     let (kind, writer) = open_refused(writer, SampleRate::HZ_44100, &[0]);
-    assert!(kind.starts_with("Rate"), "{kind}");
+    assert!(kind.starts_with("SampleRateMismatch"), "{kind}");
     let (kind, writer) = open_refused(writer, rate, &[0, 1]);
-    assert_eq!(kind, "Width { given: 2, inlet: 1 }");
+    assert_eq!(kind, "ChannelCountMismatch { given: 2, inlet: 1 }");
     let (kind, writer) = open_refused(writer, rate, &[2]);
-    assert!(kind.starts_with("Channel { channel: 2,"), "{kind}");
+    assert!(kind.starts_with("ChannelNotFound { channel: 2,"), "{kind}");
     card.refuse_to_open(ErrorKind::DeviceBusy);
     let error = Input::open(&card.to_device(), stream_config(2), &[0], writer).unwrap_err();
     assert!(matches!(

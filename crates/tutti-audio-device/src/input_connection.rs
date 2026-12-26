@@ -171,7 +171,7 @@ fn open_input<F: Float + rubato::Sample>(
                 None => (0..u16::from(device_channel_count.min(inlet_channels))).collect(),
             };
             if channels.len() != inlet_channels.count() {
-                return Err(ConnectionError::Channels {
+                return Err(ConnectionError::ChannelMismatch {
                     device: connection::to_channel_count(&channels),
                     graph: inlet_channels,
                 });

@@ -195,7 +195,10 @@ fn a_rate_that_cannot_be_converted_gives_the_writer_back() {
             ..stream_config(1)
         };
         let error = Input::open_resampled(&card.to_device(), config, &[0], writer).unwrap_err();
-        assert!(matches!(error.kind(), OpenErrorKind::Rate { .. }), "{rate}");
+        assert!(
+            matches!(error.kind(), OpenErrorKind::SampleRateMismatch { .. }),
+            "{rate}"
+        );
         writer = error.into_inner();
     }
     open(&card, config_at(44_100, 1, SampleFormat::F32), &[0], writer);

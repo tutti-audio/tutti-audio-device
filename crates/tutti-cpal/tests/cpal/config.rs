@@ -160,7 +160,7 @@ fn open(card: &FakeCard, frames: usize) -> Output<f32> {
         buffer_size: Some(Samples::new(frames)),
         ..stream_config(2)
     };
-    let routing = Routing::straight(speaker_key(), ChannelCount::MONO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::MONO);
     Output::open(&card.to_device(), config, routing, renderer).unwrap()
 }
 
@@ -270,7 +270,7 @@ fn a_device_that_refuses_twice_gives_its_reason() {
         buffer_size: Some(Samples::new(64)),
         ..stream_config(2)
     };
-    let routing = Routing::straight(speaker_key(), ChannelCount::MONO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::MONO);
     let refused = Output::open(&card.to_device(), config, routing, renderer).unwrap_err();
     let OpenErrorKind::Device(error) = refused.kind() else {
         panic!("{refused:?}");

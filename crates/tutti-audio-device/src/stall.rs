@@ -32,7 +32,8 @@ use web_time::Instant;
 /// assert!(stall.poll(11, start + Duration::from_millis(1_100)));
 /// ```
 ///
-/// In a program, pass [`Status::callbacks`](crate::Status::callbacks) and the current time:
+/// In a program, pass [`OutputStatus::callbacks`](crate::OutputStatus::callbacks) and the current
+/// time:
 ///
 /// ```no_run
 /// use std::{thread, time::Duration};
@@ -70,8 +71,8 @@ impl StallTimer {
 
     /// Returns `true` if `callbacks` has not changed for the timer's timeout, as of `now`.
     ///
-    /// `callbacks` is [`Status::callbacks`](crate::Status::callbacks). The first call only records
-    /// the count and the time. See the [type's example](Self#examples).
+    /// `callbacks` is [`OutputStatus::callbacks`](crate::OutputStatus::callbacks). The first call
+    /// only records the count and the time. See the [type's example](Self#examples).
     pub fn poll(&mut self, callbacks: u64, now: Instant) -> bool {
         match self.last_change {
             Some((seen, since)) if seen == callbacks => {

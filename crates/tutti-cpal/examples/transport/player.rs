@@ -3,7 +3,7 @@
 use std::error::Error;
 use tutti_cpal::Device;
 use tutti_cpal::tutti_audio_device::tutti_graph::{ChannelMap, Graph, NodeKey, Port, Wire};
-use tutti_cpal::tutti_audio_device::{Output, Routing, Status, StreamConfig};
+use tutti_cpal::tutti_audio_device::{Output, OutputStatus, Routing, StreamConfig};
 use tutti_nodes_metronome::{Metronome, MetronomeControls, TransportPublisher};
 use tutti_tempo::TempoMap;
 use tutti_timeline::{Command, Transport};
@@ -76,7 +76,7 @@ impl Player {
         self.graph.reclaim();
     }
 
-    pub(crate) fn status(&self) -> Status {
+    pub(crate) fn status(&self) -> OutputStatus {
         self.output.status()
     }
 

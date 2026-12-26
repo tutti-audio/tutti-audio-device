@@ -75,7 +75,7 @@ type ResamplerConstructor<F> = fn(SampleRate, SampleRate, usize) -> Option<Input
 /// * [`InputStatus::latency`], from the device to this crate;
 /// * the inlet's delay, which a following inlet reports as
 ///   [`lead`](tutti_nodes_inlet::FollowReadings::lead);
-/// * [`Status::latency`](crate::Status::latency), from the graph to the speaker.
+/// * [`OutputStatus::latency`](crate::OutputStatus::latency), from the graph to the speaker.
 ///
 /// # Dropping it
 ///
@@ -120,9 +120,10 @@ impl<F: Float> Input<F> {
     /// Every error gives the writer back, through [`OpenError::into_inner`]. Its
     /// [`kind`](OpenError::kind) is:
     ///
-    /// * [`OpenErrorKind::Rate`] if `config.sample_rate` is not the inlet's rate.
-    /// * [`OpenErrorKind::Width`] if `channels` does not have one entry for each inlet channel.
-    /// * [`OpenErrorKind::Channel`] if `channels` names a channel the stream does not have.
+    /// * [`OpenErrorKind::SampleRateMismatch`] if `config.sample_rate` is not the inlet's rate.
+    /// * [`OpenErrorKind::ChannelCountMismatch`] if `channels` does not have one entry for each
+    ///   inlet channel.
+    /// * [`OpenErrorKind::ChannelNotFound`] if `channels` names a channel the stream does not have.
     /// * [`OpenErrorKind::Device`] if the device did not open.
     pub fn open<D: InputDevice + ?Sized>(
         device: &D,
@@ -148,8 +149,8 @@ impl<F: Float> Input<F> {
     ///
     /// # Errors
     ///
-    /// Those of [`open`](Self::open), except that [`OpenErrorKind::Rate`] means that one of the
-    /// rates is not a whole number of hertz, or more than 64 times the other.
+    /// Those of [`open`](Self::open), except that [`OpenErrorKind::SampleRateMismatch`] means that
+    /// one of the rates is not a whole number of hertz, or more than 64 times the other.
     ///
     /// # Examples
     ///
@@ -196,12 +197,12 @@ impl<F: Float> Input<F> {
         let resampler =
             resampler.and_then(|new| new(config.sample_rate, inlet_rate, inlet_channel_count));
         let refusal = if !is_same_rate && resampler.is_none() {
-            Some(OpenErrorKind::Rate {
+            Some(OpenErrorKind::SampleRateMismatch {
                 device: config.sample_rate,
                 graph: inlet_rate,
             })
         } else if channels.len() != inlet_channel_count {
-            Some(OpenErrorKind::Width {
+            Some(OpenErrorKind::ChannelCountMismatch {
                 given: channels.len(),
                 inlet: inlet_channel_count,
             })
@@ -209,7 +210,7 @@ impl<F: Float> Input<F> {
             channels
                 .iter()
                 .find(|&&channel| usize::from(channel) >= config.channels.channels().count())
-                .map(|&channel| OpenErrorKind::Channel {
+                .map(|&channel| OpenErrorKind::ChannelNotFound {
                     channel,
                     channels: config.channels.channels(),
                 })
@@ -451,10 +452,10 @@ impl<F: Float> CaptureState<F> {
             None => (device_frames, Duration::ZERO),
         };
         // A time of recording after the callback's own is no time.
-        let latency = time.called.checked_sub(time.recorded);
+        let latency = time.called_at.checked_sub(time.recorded_at);
         // Nor is one before the clock's start, which the first frames of a converted stream can
         // have.
-        let recorded = latency.and_then(|_| time.recorded.checked_sub(delay));
+        let recorded = latency.and_then(|_| time.recorded_at.checked_sub(delay));
         status_writer.start(frames, latency.map(|latency| latency + delay), recorded);
 
         let mut dropped_frames = 0;
@@ -519,12 +520,12 @@ impl<F: Float> CaptureState<F> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputTime {
     /// When the device handed the buffer over.
-    pub called: Duration,
+    pub called_at: Duration,
     /// When the buffer's first frame was recorded.
     ///
-    /// A backend that does not know gives [`Duration::MAX`]. A time after `called` counts as
+    /// A backend that does not know gives [`Duration::MAX`]. A time after `called_at` counts as
     /// unknown.
-    pub recorded: Duration,
+    pub recorded_at: Duration,
 }
 
 /// Takes the buffers that a device records into a graph.

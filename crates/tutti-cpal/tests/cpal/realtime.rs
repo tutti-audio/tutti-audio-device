@@ -8,7 +8,7 @@ use tutti_cpal::tutti_audio_device::tutti_graph::ChannelMap;
 
 #[test]
 fn a_callback_does_not_allocate_or_free() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let mut playing = play(
         ChannelMap::STEREO,
         ramp_signal(),

@@ -14,10 +14,10 @@ const MAX_NOTICES: usize = 16;
 ///
 /// Read events with [`Output::next_event`](crate::Output::next_event) or
 /// [`Input::next_event`](crate::Input::next_event). Short glitches are not events; they are
-/// counted in [`Status::dropouts`](crate::Status::dropouts).
+/// counted in [`OutputStatus::dropouts`](crate::OutputStatus::dropouts).
 ///
-/// Up to 16 notices and one loss wait to be read. What arrives while there is no room is
-/// dropped and counted in [`Status::events_lost`](crate::Status::events_lost). The loss has its
+/// Up to 16 notices and one loss wait to be read. What arrives while there is no room is dropped
+/// and counted in [`OutputStatus::events_lost`](crate::OutputStatus::events_lost). The loss has its
 /// own place, so a flood of notices cannot push it out.
 ///
 /// # Examples
@@ -47,7 +47,7 @@ pub enum Event {
     /// Its device is gone, its configuration no longer holds, or the audio system it belongs to is
     /// gone. It is read once for a stream: what a backend reports as lost after that is the same
     /// loss, and is neither read again nor counted in
-    /// [`Status::events_lost`](crate::Status::events_lost).
+    /// [`OutputStatus::events_lost`](crate::OutputStatus::events_lost).
     Lost(DeviceError),
     /// The stream goes on, but something changed or went wrong.
     ///
@@ -149,7 +149,7 @@ impl Reporter {
     /// Only the first such report is kept.
     /// If nobody has read the earlier reports, this one can be dropped here, which frees its
     /// message on this thread.
-    pub fn error(&self, error: DeviceError) {
+    pub fn report_error(&self, error: DeviceError) {
         let is_loss = error.kind().is_loss();
         // Only which report is first matters, and nothing else is published by it.
         if is_loss && self.flags.is_lost.swap(true, Ordering::Relaxed) {
@@ -167,7 +167,7 @@ impl Reporter {
     }
 
     /// Counts a glitch: the device needed sound, or room for it, that was not there in time.
-    pub fn dropout(&self) {
+    pub fn report_dropout(&self) {
         self.dropouts.add(1);
     }
 

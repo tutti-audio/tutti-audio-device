@@ -44,7 +44,7 @@ pub struct StreamConfig {
     /// How many frames the device asks for at once, or `None` for its own choice.
     ///
     /// It is a wish: a device that refuses the size is opened with its own.
-    /// [`Status::max_callback`](crate::Status::max_callback) says what it asks for.
+    /// [`OutputStatus::max_callback`](crate::OutputStatus::max_callback) says what it asks for.
     pub buffer_size: Option<Samples>,
 }
 
@@ -107,7 +107,7 @@ pub struct StreamConfig {
 ///             while !is_over.load(Relaxed) {
 ///                 if is_playing.load(Relaxed) {
 ///                     let now = start.elapsed();
-///                     let time = OutputTime { called: now, heard: now };
+///                     let time = OutputTime { called_at: now, heard_at: now };
 ///                     callback.render(&mut buffer, time, |value: f32| value);
 ///                 }
 ///                 thread::sleep(Duration::from_millis(10));

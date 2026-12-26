@@ -50,7 +50,7 @@ use web_time::Instant;
 /// read the newest callback's length past the count.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
-pub struct Status {
+pub struct OutputStatus {
     /// The number of callbacks started.
     pub callbacks: u64,
     /// The number of frames those callbacks asked for, without the silent ones after
@@ -106,7 +106,7 @@ pub struct Status {
     start_frame: Frame,
 }
 
-impl Status {
+impl OutputStatus {
     /// Moves the times by `offset`, by which the latency is longer than the backend reported.
     pub(crate) fn add_latency(&mut self, offset: Seconds) {
         self.latency = self.latency.map(|latency| add_offset(latency, offset));
@@ -580,7 +580,7 @@ fn to_nanos(duration: Duration) -> u64 {
 
 impl StatusReader {
     /// The newest reading, with the stream's clock reading `stream_now` at `now`.
-    pub(crate) fn read(&self, stream_now: Duration, now: Instant) -> Status {
+    pub(crate) fn read(&self, stream_now: Duration, now: Instant) -> OutputStatus {
         let counts = self.latest_counts();
         let heard = TimedFrame::new(
             self.rate,
@@ -589,7 +589,7 @@ impl StatusReader {
             stream_now,
             now,
         );
-        Status {
+        OutputStatus {
             callbacks: counts.callbacks,
             frames: counts.frames,
             next_frame: Frame::new(counts.next_frame),
@@ -724,7 +724,7 @@ mod tests {
 
     const RATE: SampleRate = SampleRate::HZ_48000;
 
-    fn read_status(status_reader: &StatusReader, stream_now: u64, now: Instant) -> Status {
+    fn read_status(status_reader: &StatusReader, stream_now: u64, now: Instant) -> OutputStatus {
         status_reader.read(Duration::from_millis(stream_now), now)
     }
 

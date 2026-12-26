@@ -243,7 +243,7 @@ fn values_that_do_not_fit_are_counted() {
 
 #[test]
 fn a_device_with_the_graphs_rate_gets_the_graphs_frames() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let plain = play(
         ChannelMap::STEREO,
         ramp_signal(),
@@ -329,7 +329,7 @@ fn the_times_include_the_delay() {
 
 #[test]
 fn a_callback_does_not_allocate_or_free() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let map = ChannelMap::STEREO;
     let playing = play_resampled(
         FakeCard::new(),
@@ -396,7 +396,10 @@ fn open_refuses_the_rate_before_the_routing() {
     let routing = Routing::new().connect(speaker_key(), 0, 5);
     let error = Output::open(&card.to_device(), config_at(44_100, 1), routing, renderer);
     let error = error.unwrap_err();
-    assert!(matches!(error.kind(), OpenErrorKind::Rate { .. }));
+    assert!(matches!(
+        error.kind(),
+        OpenErrorKind::SampleRateMismatch { .. }
+    ));
 }
 
 /// Two outputs of the graph whose channels have the same number.
@@ -444,7 +447,7 @@ fn the_load_is_of_the_devices_time() {
 /// A backend should not ask for a part of a frame, but it does no harm.
 #[test]
 fn a_part_of_a_frame_is_silent() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let map = ChannelMap::STEREO;
     let playing = play_resampled(
         FakeCard::new(),
