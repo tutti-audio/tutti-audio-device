@@ -103,8 +103,8 @@ impl OutputDevice for SilentDevice {
             thread_playback.run_until_closed(period, || {
                 let now = start.elapsed();
                 let time = OutputTime {
-                    called: now,
-                    heard: now + period,
+                    called_at: now,
+                    heard_at: now + period,
                 };
                 callback.render(&mut buffer, time, |value: f32| value);
             });

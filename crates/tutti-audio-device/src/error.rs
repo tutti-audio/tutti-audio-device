@@ -111,7 +111,7 @@ pub enum OpenErrorKind {
     /// has at most 64 times the rate of the device, and an input's two rates differ by at most
     /// that much.
     #[error("the device rate {} differs from the graph or inlet rate {}", .device.get(), .graph.get())]
-    Rate {
+    SampleRateMismatch {
         /// The rate in the stream's configuration.
         device: SampleRate,
         /// The rate the graph or the inlet was made for.
@@ -119,7 +119,7 @@ pub enum OpenErrorKind {
     },
     /// A device channel was named that the stream does not have.
     #[error("device channel {channel} does not exist; the stream has {}", .channels.count())]
-    Channel {
+    ChannelNotFound {
         /// The channel that was named, counted from 0.
         channel: u16,
         /// The number of channels the stream has.
@@ -128,10 +128,10 @@ pub enum OpenErrorKind {
     /// The [`Routing`](crate::Routing) puts two things on this device channel. Add them together in
     /// the graph instead.
     #[error("device channel {0} is routed twice; sum in the graph")]
-    Twice(u16),
+    ChannelUsedTwice(u16),
     /// The number of device channels chosen for an input differs from the inlet's channel count.
     #[error("{given} channels chosen for an inlet of {inlet}")]
-    Width {
+    ChannelCountMismatch {
         /// The number of device channels chosen.
         given: usize,
         /// The number of channels the inlet has.
@@ -140,7 +140,7 @@ pub enum OpenErrorKind {
     /// The graph was built to render offline (not in step with a device), where its nodes may stop
     /// to wait or to allocate memory, which a sound callback must not.
     #[error("the renderer was prepared for offline rendering")]
-    Offline,
+    OfflineGraph,
 }
 
 /// Why a device failed, as its backend tells it.

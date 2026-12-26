@@ -6,7 +6,7 @@ use crate::fade::{self, CallbackFade, FadeControl, Fader, apply_fade};
 use crate::panic_catcher::PanicCatcher;
 use crate::resampler::{MAX_DEVICE_FRAMES, Resampler};
 use crate::routing::ChannelConnection;
-use crate::status::{self, CallbackSize, Status, StatusReader, StatusWriter};
+use crate::status::{self, CallbackSize, OutputStatus, StatusReader, StatusWriter};
 use crate::{
     DeviceError, DeviceErrorKind, Event, OpenError, OpenErrorKind, OutputDevice, Routing,
     StopError, Stream, StreamConfig,
@@ -118,10 +118,11 @@ impl<F: Float> Output<F> {
     /// Every error gives the renderer back, through [`OpenError::into_inner`]. Its
     /// [`kind`](OpenError::kind) is:
     ///
-    /// * [`OpenErrorKind::Offline`] if the graph was built for offline rendering.
-    /// * [`OpenErrorKind::Rate`] if `config.sample_rate` is not the graph's rate.
-    /// * [`OpenErrorKind::Channel`] if `routing` names a device channel the stream does not have.
-    /// * [`OpenErrorKind::Twice`] if `routing` names one device channel twice.
+    /// * [`OpenErrorKind::OfflineGraph`] if the graph was built for offline rendering.
+    /// * [`OpenErrorKind::SampleRateMismatch`] if `config.sample_rate` is not the graph's rate.
+    /// * [`OpenErrorKind::ChannelNotFound`] if `routing` names a device channel the stream does not
+    ///   have.
+    /// * [`OpenErrorKind::ChannelUsedTwice`] if `routing` names one device channel twice.
     /// * [`OpenErrorKind::Device`] if the device did not open.
     pub fn open<D: OutputDevice + ?Sized>(
         device: &D,
@@ -143,14 +144,15 @@ impl<F: Float> Output<F> {
     /// frames of the lower rate (2.9 ms at 44.1 kHz), and removes what is close to half of that
     /// rate or above it.
     ///
-    /// The frames of a [`Status`] are the graph's, as in every stream, and its times include the
-    /// delay. So a device at 44.1 kHz that asks for 441 frames counts as 480 of a graph at 48 kHz.
+    /// The frames of an [`OutputStatus`] are the graph's, as in every stream, and its times include
+    /// the delay. So a device at 44.1 kHz that asks for 441 frames counts as 480 of a graph at 48
+    /// kHz.
     ///
     /// # Errors
     ///
-    /// Those of [`open`](Self::open), except that [`OpenErrorKind::Rate`] means that one of the
-    /// rates is not a whole number of hertz, or that the graph's is more than 64 times the
-    /// device's.
+    /// Those of [`open`](Self::open), except that [`OpenErrorKind::SampleRateMismatch`] means that
+    /// one of the rates is not a whole number of hertz, or that the graph's is more than 64 times
+    /// the device's.
     ///
     /// # Examples
     ///
@@ -193,11 +195,11 @@ impl<F: Float> Output<F> {
     ) -> Result<Self, OpenError<Renderer<F>>> {
         let graph_config = renderer.config();
         if graph_config.mode() == RenderMode::Offline {
-            return Err(OpenError::new(OpenErrorKind::Offline, renderer));
+            return Err(OpenError::new(OpenErrorKind::OfflineGraph, renderer));
         }
         let graph_rate = graph_config.sample_rate();
         let is_same_rate = config.sample_rate == graph_rate;
-        let rate_error = OpenErrorKind::Rate {
+        let rate_error = OpenErrorKind::SampleRateMismatch {
             device: config.sample_rate,
             graph: graph_rate,
         };
@@ -297,7 +299,7 @@ impl<F: Float> Output<F> {
     /// }
     /// ```
     #[must_use]
-    pub fn status(&self) -> Status {
+    pub fn status(&self) -> OutputStatus {
         let mut status = self.status_reader.read(self.stream.now(), Instant::now());
         status.add_latency(self.latency_offset);
         status.dropouts = self.event_receiver.dropouts();
@@ -346,7 +348,7 @@ impl<F: Float> Output<F> {
     /// [closes](Self::is_closed), and once during this call, for anything reported earlier.
     ///
     /// Several reports can arrive as one wake-up, so read until `next_event` returns `None` each
-    /// time. A [dropout](crate::Status::dropouts) is only counted and does not notify. See
+    /// time. A [dropout](crate::OutputStatus::dropouts) is only counted and does not notify. See
     /// [`tutti_rt_notify`] for how to wait on a notifier.
     ///
     /// # Panics
@@ -386,8 +388,8 @@ impl<F: Float> Output<F> {
     /// What the app shows with the sound is then early, and a recording lands late. Let the user
     /// set this if they notice it. It can be negative, for a device that states too much.
     ///
-    /// It changes [`Status::latency`] and the times of a [`Status`], from the next one on, and no
-    /// sound. It is zero at first.
+    /// It changes [`OutputStatus::latency`] and the times of an [`OutputStatus`], from the next one
+    /// on, and no sound. It is zero at first.
     ///
     /// # Examples
     ///
@@ -582,14 +584,14 @@ impl<F: Float> RenderState<F> {
         // While the sound fades out, only the frames before its end are rendered.
         let (frames, callback_fade) = fader.advance(asked_frames, |frame| {
             let into_callback = Duration::from_secs_f64(frame as f64 / *graph_rate);
-            let start = time.heard.max(time.called);
+            let start = time.heard_at.max(time.called_at);
             start.saturating_add(delay).saturating_add(into_callback)
         });
         // A time of being heard before the callback's own is no time.
         let timing = time
-            .heard
-            .checked_sub(time.called)
-            .map(|latency| (latency + delay, time.heard.saturating_add(delay)));
+            .heard_at
+            .checked_sub(time.called_at)
+            .map(|latency| (latency + delay, time.heard_at.saturating_add(delay)));
         let callback_size = if frames == asked_frames && !fader.has_faded_out() {
             CallbackSize::Whole { max: max_frames }
         } else {
@@ -786,11 +788,11 @@ pub(crate) fn open_with_buffer_size<T>(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OutputTime {
     /// When the device asked for the buffer.
-    pub called: Duration,
+    pub called_at: Duration,
     /// When the buffer's first frame is heard.
     ///
-    /// A backend that does not know gives zero. A time before `called` counts as unknown.
-    pub heard: Duration,
+    /// A backend that does not know gives zero. A time before `called_at` counts as unknown.
+    pub heard_at: Duration,
 }
 
 /// Fills a device's buffers with the sound of a graph.

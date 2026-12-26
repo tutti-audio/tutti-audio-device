@@ -94,7 +94,7 @@ fn it_refuses_and_is_unplugged_on_request() {
     output.pause().unwrap();
     device.refuse_to_play(None);
     output.play().unwrap();
-    device.report(DeviceErrorKind::Moved);
+    device.report_error(DeviceErrorKind::Moved);
     assert!(matches!(output.next_event(), Some(Event::Notice(_))));
 
     device.unplug();
@@ -111,7 +111,7 @@ fn it_refuses_and_is_unplugged_on_request() {
     assert!(output.pause().is_err());
     drop(output);
     assert_eq!(device.render(1), Some(vec![0.0; 2]));
-    device.report(DeviceErrorKind::Invalidated);
+    device.report_error(DeviceErrorKind::Invalidated);
     assert!(next.play().is_err());
     assert_eq!(device.render(1), None);
 }
@@ -163,7 +163,7 @@ fn it_records() {
     assert!(!device.record(&[0.5; 480]));
     input.play().unwrap();
     assert!(device.record(&[0.5; 480]));
-    device.report(DeviceErrorKind::Moved);
+    device.report_error(DeviceErrorKind::Moved);
     assert!(matches!(input.next_event(), Some(Event::Notice(_))));
     let status = input.status();
     assert_eq!(status.frames, 480);
@@ -207,7 +207,7 @@ fn frames_for_an_inlet_that_is_gone_are_counted_as_dropped() {
     // Both buffers fit the ring of 1000 frames, which no node reads.
     assert!(device.record(&[0.5; 480]));
     assert!(device.record(&[0.5; 1_000]));
-    assert_eq!(input.status().dropped, 1_480);
+    assert_eq!(input.status().dropped_frames, 1_480);
 }
 
 #[test]
@@ -216,11 +216,11 @@ fn a_loss_the_backend_repeats_is_reported_once() {
     let (_graph, output) = play(&device);
     device.unplug();
     assert!(matches!(output.next_event(), Some(Event::Lost(_))));
-    device.report(DeviceErrorKind::NotAvailable);
+    device.report_error(DeviceErrorKind::NotAvailable);
     assert!(output.next_event().is_none());
     // Nor is it a second event that found no room.
-    device.report(DeviceErrorKind::NotAvailable);
-    device.report(DeviceErrorKind::Invalidated);
+    device.report_error(DeviceErrorKind::NotAvailable);
+    device.report_error(DeviceErrorKind::Invalidated);
     assert!(output.next_event().is_none());
     assert_eq!(output.status().events_lost, 0);
 }

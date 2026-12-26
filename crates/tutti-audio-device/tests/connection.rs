@@ -231,7 +231,7 @@ fn a_device_whose_settings_changed_is_opened_again_at_once() {
     let a = device("a");
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(10_000), &[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     let events = app.run(ms(60), &[&a]);
     assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
 }
@@ -269,7 +269,7 @@ fn a_device_that_is_lost_again_and_again_is_not_opened_all_the_time() {
     let mut app = start_app(&[&a], ConnectionConfig::new());
     for _ in 0..3_000 {
         app.run(ms(10), &[&a]);
-        a.report(DeviceErrorKind::Invalidated);
+        a.report_error(DeviceErrorKind::Invalidated);
     }
     // At 0, again at once, and then at 1, 3, 7, 15 and 23 seconds.
     assert_eq!(a.open_count(), 7);
@@ -326,7 +326,7 @@ fn a_notice_does_not_interrupt() {
     let a = device("a");
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(10), &[&a]);
-    a.report(DeviceErrorKind::Moved);
+    a.report_error(DeviceErrorKind::Moved);
     let events = app.run(ms(100), &[&a]);
     assert_eq!(events, ["notice: the sound moved to another device"]);
 }
@@ -532,9 +532,9 @@ fn a_device_that_is_lost_twice_comes_back() {
     let (a, b) = (device("a"), device("b"));
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     app.run(ms(20_000), &[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     app.run(ms(3_000), &[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     let events = app.run(ms(100), &[&b]);
     assert_eq!(events, ["lost: the device failed", "opened b", "running"]);
     assert_eq!(app.run(ms(3_000), &[&a, &b]), ["opened a", "running"]);
@@ -546,12 +546,12 @@ fn a_device_that_is_lost_again_before_it_plays_comes_back() {
     let (a, b) = (device("a"), device("b"));
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     app.run(ms(20_000), &[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     // It is open again, and does not run yet.
     app.connection.poll(app.now).unwrap();
     app.connection.poll(app.now).unwrap();
     assert_eq!((app.device_name(), a.open_count()), (Some("a"), 2));
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     app.run(ms(100), &[&b]);
     assert_eq!(app.device_name(), Some("b"));
     assert_eq!(app.run(ms(3_000), &[&a, &b]), ["opened a", "running"]);
@@ -567,12 +567,12 @@ fn a_device_that_was_in_use_before_it_worked_is_opened_again_at_once() {
     app.run(ms(4_000), &[&a]);
     assert_eq!(app.device_name(), Some("a"));
     app.set_devices(&[&a, &b]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     let events = app.run(ms(60), &[&a, &b]);
     assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
     // After the next loss it waits for one second, and not for eight.
     app.set_devices(&[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     assert_eq!(app.run(ms(900), &[&a]), ["lost: the device failed"]);
     assert_eq!(app.run(ms(200), &[&a]), ["opened a", "running"]);
 }
@@ -594,7 +594,7 @@ fn a_device_that_is_back_interrupts_no_other_one_later() {
     let (a, b, c) = (device("a"), device("b"), device("c"));
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     app.run(ms(10_000), &[&a]);
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     app.run(ms(1_000), &[&a]);
     app.set_devices(&[&c, &a, &b]);
     app.run(ms(2_500), &[&a, &c]);
@@ -613,7 +613,7 @@ fn a_device_that_never_lasts_leaves_the_next_one_alone() {
     for _ in 0..1_200 {
         app.run(ms(100), &[&a, &b]);
         if app.device_name() == Some("a") {
-            a.report(DeviceErrorKind::Invalidated);
+            a.report_error(DeviceErrorKind::Invalidated);
         }
     }
     // At once again after the first time, and then until the third failure.
@@ -631,7 +631,7 @@ fn a_device_that_is_lost_before_it_plays_did_not_work() {
         b.render(480);
         app.now += ms(10);
     }
-    a.report(DeviceErrorKind::Invalidated);
+    a.report_error(DeviceErrorKind::Invalidated);
     a.refuse_to_open(DeviceErrorKind::Busy);
     app.run(ms(20_000), &[&b]);
     assert_eq!((app.device_name(), b.open_count()), (Some("b"), 2));
@@ -650,7 +650,7 @@ fn a_device_that_is_not_listed_while_it_plays_is_not_opened_all_the_time() {
             app.set_devices(&[&other]);
             app.run(ms(2_500), &[&a]);
             app.set_devices(&[&a]);
-            a.report(DeviceErrorKind::Invalidated);
+            a.report_error(DeviceErrorKind::Invalidated);
         }
     }
     // It waits up to 8 seconds between them. Without that it would be opened 23 times.
@@ -725,7 +725,7 @@ fn failures_from_before_a_device_worked_do_not_count() {
     app.run(ms(20_000), &[&a]);
     app.set_devices(&[&a, &b]);
     for _ in 0..2 {
-        a.report(DeviceErrorKind::Invalidated);
+        a.report_error(DeviceErrorKind::Invalidated);
         let events = app.run(ms(9_000), &[&a]);
         assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
     }
@@ -1071,7 +1071,7 @@ fn the_sound_comes_back_after_anything() {
                 1 | 2 => device.plug_in(),
                 3 => device.refuse_to_open(DeviceErrorKind::Busy),
                 4 => device.refuse_to_play(DeviceErrorKind::Other),
-                5 => device.report(DeviceErrorKind::Invalidated),
+                5 => device.report_error(DeviceErrorKind::Invalidated),
                 6 => app.set_devices(&all[random_below(3) as usize..]),
                 7 => app.connection.reopen(app.now),
                 8 => device.drop_callbacks(),
@@ -1134,7 +1134,7 @@ fn an_input_goes_to_the_next_device_and_the_inlet_counts_on() {
     assert_eq!(connection.device().unwrap().name, "b");
     assert!(b.record(&[0.5; 2_000]));
     let status = clock.status().unwrap();
-    assert_eq!(status.accepted_frame(Frame::new(0)), Some(100));
+    assert_eq!(status.inlet_frame(Frame::new(0)), Some(100));
     let writer = connection.stop().unwrap();
     assert_eq!(writer.accepted(), 100 + status.frames);
     assert!(clock.status().is_none());
@@ -1157,6 +1157,8 @@ fn an_input_records_the_channels_that_were_chosen() {
     connection.poll(Instant::now()).unwrap();
     assert!(matches!(
         connection.next_event(),
-        Some(ConnectionEvent::Lost(ConnectionError::Channels { .. }))
+        Some(ConnectionEvent::Lost(
+            ConnectionError::ChannelMismatch { .. }
+        ))
     ));
 }

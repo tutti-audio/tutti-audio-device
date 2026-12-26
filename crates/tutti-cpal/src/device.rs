@@ -431,8 +431,8 @@ fn to_duration(instant: cpal::StreamInstant) -> Duration {
 /// Gives what cpal reports to `reporter`.
 fn error_callback(reporter: Reporter) -> impl FnMut(cpal::Error) + Send + 'static {
     move |error| match error.kind() {
-        cpal::ErrorKind::Xrun => reporter.dropout(),
-        _ => reporter.error(to_device_error(error)),
+        cpal::ErrorKind::Xrun => reporter.report_dropout(),
+        _ => reporter.report_error(to_device_error(error)),
     }
 }
 
@@ -454,8 +454,8 @@ impl<F: Float> FormatVisitor for BuildOutput<'_, F> {
             move |data: &mut [D], info: &cpal::OutputCallbackInfo| {
                 let at = info.timestamp();
                 let time = OutputTime {
-                    called: to_duration(at.callback),
-                    heard: to_duration(at.playback),
+                    called_at: to_duration(at.callback),
+                    heard_at: to_duration(at.playback),
                 };
                 callback.render(data, time, D::from_value);
             },
@@ -483,8 +483,8 @@ impl<F: Float> FormatVisitor for BuildInput<'_, F> {
             move |data: &[D], info: &cpal::InputCallbackInfo| {
                 let at = info.timestamp();
                 let time = InputTime {
-                    called: to_duration(at.callback),
-                    recorded: to_duration(at.capture),
+                    called_at: to_duration(at.callback),
+                    recorded_at: to_duration(at.capture),
                 };
                 callback.capture(data, time, D::to_value);
             },

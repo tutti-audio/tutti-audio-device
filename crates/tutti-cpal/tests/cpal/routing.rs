@@ -34,8 +34,8 @@ fn a_connection_names_both_channels_and_the_rest_of_the_device_is_silent() {
 }
 
 #[test]
-fn a_straight_routing_takes_each_channel_to_its_own() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+fn a_one_to_one_routing_takes_each_channel_to_its_own() {
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let playing = play(
         ChannelMap::STEREO,
         ramp_signal(),
@@ -78,7 +78,7 @@ fn a_connection_to_an_output_or_channel_the_graph_lacks_plays_silence() {
 
 #[test]
 fn callbacks_of_any_length_play_the_graph_frame_by_frame() {
-    let routing = Routing::straight(speaker_key(), ChannelCount::STEREO);
+    let routing = Routing::one_to_one(speaker_key(), ChannelCount::STEREO);
     let playing = play(
         ChannelMap::STEREO,
         ramp_signal(),

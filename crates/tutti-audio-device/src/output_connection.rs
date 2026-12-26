@@ -6,7 +6,7 @@ use crate::connection::{
 };
 use crate::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, OpenDevice, Output,
-    OutputDevice, Routing, Status, StopError, StreamConfig,
+    OutputDevice, OutputStatus, Routing, StopError, StreamConfig,
 };
 use core::fmt;
 use std::sync::{Arc, Mutex};
@@ -277,7 +277,7 @@ fn choose_routing(
     };
     routing.ok_or_else(|| {
         let chosen = config.channels.as_ref();
-        ConnectionError::Channels {
+        ConnectionError::ChannelMismatch {
             device: chosen.map_or(stream_config.channels.channels(), |chosen| {
                 connection::to_channel_count(chosen)
             }),
@@ -338,11 +338,11 @@ impl<F: Float> DeviceStream for Output<F> {
 /// What a clock reads, whatever the float of the graph.
 trait ReadOutput: Send + Sync {
     /// The status of the device that is open, or the frame to go on with if there is none.
-    fn read_status(&self) -> Result<Status, u64>;
+    fn read_status(&self) -> Result<OutputStatus, u64>;
 }
 
 impl<F: Float> ReadOutput for Mutex<SharedStream<Output<F>>> {
-    fn read_status(&self) -> Result<Status, u64> {
+    fn read_status(&self) -> Result<OutputStatus, u64> {
         let shared_stream = lock_stream(self);
         shared_stream
             .stream
@@ -382,7 +382,7 @@ impl OutputClock {
     ///
     /// The counts begin again with each device.
     #[must_use]
-    pub fn status(&self) -> Option<Status> {
+    pub fn status(&self) -> Option<OutputStatus> {
         self.0.read_status().ok()
     }
 
@@ -395,7 +395,7 @@ impl OutputClock {
     }
 
     /// Returns the first frame at which a change sent now can still take effect. See
-    /// [`Status::earliest_frame`].
+    /// [`OutputStatus::earliest_frame`].
     ///
     /// Without a device nothing is rendered in the meantime, so only `graph_latency` is added. The
     /// frame is therefore a little earlier after a device was closed than before.
@@ -407,14 +407,15 @@ impl OutputClock {
         }
     }
 
-    /// Returns when `frame` is heard, or `None` if no device says so. See [`Status::heard_at`].
+    /// Returns when `frame` is heard, or `None` if no device says so. See
+    /// [`OutputStatus::heard_at`].
     #[must_use]
     pub fn heard_at(&self, frame: Frame) -> Option<Instant> {
         self.status()?.heard_at(frame)
     }
 
     /// Returns the frame that is heard at `at`, or `None` if no device says so. See
-    /// [`Status::frame_at`].
+    /// [`OutputStatus::frame_at`].
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
         self.status()?.frame_at(at)

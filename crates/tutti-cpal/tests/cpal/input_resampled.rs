@@ -95,7 +95,7 @@ fn each_frame_is_the_sound_of_its_time() {
                 );
             }
         }
-        assert_eq!(input.status().dropped, 0);
+        assert_eq!(input.status().dropped_frames, 0);
     }
 }
 
@@ -109,7 +109,7 @@ fn a_second_of_the_device_is_a_second_of_the_inlet() {
             card.call_input(&vec![0.0_f32; period], Duration::ZERO, Duration::ZERO);
             let status = input.status();
             if let Some(last) = status.frames.checked_sub(1) {
-                assert_eq!(status.accepted_frame(Frame::new(last)), Some(last));
+                assert_eq!(status.inlet_frame(Frame::new(last)), Some(last));
             }
             inlet_graph.render(8_192);
             left -= period;
@@ -173,7 +173,7 @@ fn a_callback_does_not_allocate_and_counts_what_does_not_fit() {
             card.call_input(&buffer, Duration::ZERO, Duration::ZERO);
         });
         let status = input.status();
-        assert_eq!(status.dropped, status.frames - 100);
+        assert_eq!(status.dropped_frames, status.frames - 100);
     }
 }
 
@@ -195,7 +195,10 @@ fn a_rate_that_cannot_be_converted_gives_the_writer_back() {
             ..stream_config(1)
         };
         let error = Input::open_resampled(&card.to_device(), config, &[0], writer).unwrap_err();
-        assert!(matches!(error.kind(), OpenErrorKind::Rate { .. }), "{rate}");
+        assert!(
+            matches!(error.kind(), OpenErrorKind::SampleRateMismatch { .. }),
+            "{rate}"
+        );
         writer = error.into_inner();
     }
     open(&card, config_at(44_100, 1, SampleFormat::F32), &[0], writer);

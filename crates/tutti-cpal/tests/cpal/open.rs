@@ -30,13 +30,13 @@ fn refused(
     let error = open(card, config_of, routing, renderer).unwrap_err();
     assert_eq!(card.opened_config(), None);
     let kind = match error.kind() {
-        OpenErrorKind::Offline => OpenErrorKind::Offline,
-        OpenErrorKind::Twice(channel) => OpenErrorKind::Twice(*channel),
-        OpenErrorKind::Channel { channel, channels } => OpenErrorKind::Channel {
+        OpenErrorKind::OfflineGraph => OpenErrorKind::OfflineGraph,
+        OpenErrorKind::ChannelUsedTwice(channel) => OpenErrorKind::ChannelUsedTwice(*channel),
+        OpenErrorKind::ChannelNotFound { channel, channels } => OpenErrorKind::ChannelNotFound {
             channel: *channel,
             channels: *channels,
         },
-        OpenErrorKind::Rate { device, graph } => OpenErrorKind::Rate {
+        OpenErrorKind::SampleRateMismatch { device, graph } => OpenErrorKind::SampleRateMismatch {
             device: *device,
             graph: *graph,
         },
@@ -61,7 +61,7 @@ fn plays(renderer: Renderer<f32>) {
 fn an_offline_renderer_is_refused() {
     let card = FakeCard::new();
     let (kind, renderer) = refused(&card, RenderMode::Offline, stream_config(1), Routing::new());
-    assert!(matches!(kind, OpenErrorKind::Offline));
+    assert!(matches!(kind, OpenErrorKind::OfflineGraph));
     assert_eq!(renderer.config().mode(), RenderMode::Offline);
 }
 
@@ -75,7 +75,7 @@ fn a_rate_other_than_the_graphs_is_refused() {
     let (kind, renderer) = refused(&card, RenderMode::Realtime, other, Routing::new());
     assert!(matches!(
         kind,
-        OpenErrorKind::Rate { device, graph }
+        OpenErrorKind::SampleRateMismatch { device, graph }
             if (device, graph) == (SampleRate::HZ_44100, SampleRate::HZ_48000)
     ));
     plays(renderer);
@@ -88,7 +88,7 @@ fn a_device_channel_that_does_not_exist_is_refused() {
     let (kind, renderer) = refused(&card, RenderMode::Realtime, stream_config(2), routing);
     assert!(matches!(
         kind,
-        OpenErrorKind::Channel {
+        OpenErrorKind::ChannelNotFound {
             channel: 2,
             channels: ChannelCount::STEREO
         }
@@ -103,7 +103,7 @@ fn two_connections_to_one_device_channel_are_refused() {
         .connect(speaker_key(), 0, 1)
         .connect(speaker_key(), 0, 1);
     let (kind, renderer) = refused(&card, RenderMode::Realtime, stream_config(2), routing);
-    assert!(matches!(kind, OpenErrorKind::Twice(1)));
+    assert!(matches!(kind, OpenErrorKind::ChannelUsedTwice(1)));
     plays(renderer);
 }
 

@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "{} frames captured, {} dropped, {} lost at the inlet",
         status.frames,
-        status.dropped,
+        status.dropped_frames,
         inlet.losses().lost
     );
     Ok(())

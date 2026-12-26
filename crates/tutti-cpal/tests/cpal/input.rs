@@ -143,13 +143,13 @@ fn frames_the_ring_has_no_room_for_are_the_newest_and_are_counted() {
     let input = open(&card, 1, SampleFormat::F32, &[0], writer);
     let buffer: Vec<f32> = (0..600).map(sample_value).collect();
     capture(&card, &buffer);
-    assert_eq!(input.status().dropped, 100);
+    assert_eq!(input.status().dropped_frames, 100);
     capture(&card, &buffer[..10]);
-    assert_eq!(input.status().dropped, 110);
+    assert_eq!(input.status().dropped_frames, 110);
     assert_eq!(inlet_graph.render(500), [buffer[..500].to_vec()]);
     // There is room again.
     capture(&card, &buffer[..10]);
-    assert_eq!(input.status().dropped, 110);
+    assert_eq!(input.status().dropped_frames, 110);
     assert_eq!(inlet_graph.render(10), [buffer[..10].to_vec()]);
 }
 
@@ -203,11 +203,11 @@ fn each_refusal_gives_the_writer_back() {
     };
     let rate = SampleRate::HZ_48000;
     let (kind, writer) = open_refused(writer, SampleRate::HZ_44100, &[0]);
-    assert!(kind.starts_with("Rate"), "{kind}");
+    assert!(kind.starts_with("SampleRateMismatch"), "{kind}");
     let (kind, writer) = open_refused(writer, rate, &[0, 1]);
-    assert_eq!(kind, "Width { given: 2, inlet: 1 }");
+    assert_eq!(kind, "ChannelCountMismatch { given: 2, inlet: 1 }");
     let (kind, writer) = open_refused(writer, rate, &[2]);
-    assert!(kind.starts_with("Channel { channel: 2,"), "{kind}");
+    assert!(kind.starts_with("ChannelNotFound { channel: 2,"), "{kind}");
     card.refuse_to_open(ErrorKind::DeviceBusy);
     let error = Input::open(&card.to_device(), stream_config(2), &[0], writer).unwrap_err();
     assert!(matches!(
@@ -273,20 +273,20 @@ fn a_device_frame_has_the_number_the_inlet_counts_past_a_drop() {
     let input = open(&card, 1, SampleFormat::F32, &[0], writer);
     let buffer: Vec<f32> = (0..600).map(sample_value).collect();
     capture(&card, &buffer[..400]);
-    assert_eq!(input.status().accepted_frame(Frame::new(399)), Some(399));
-    assert_eq!(input.status().accepted_frame(Frame::new(400)), None);
+    assert_eq!(input.status().inlet_frame(Frame::new(399)), Some(399));
+    assert_eq!(input.status().inlet_frame(Frame::new(400)), None);
     // 100 of these fit, and 100 are dropped.
     capture(&card, &buffer[400..]);
     for frame in [0, 399, 450, 599] {
-        assert_eq!(input.status().accepted_frame(Frame::new(frame)), None);
+        assert_eq!(input.status().inlet_frame(Frame::new(frame)), None);
     }
     assert_eq!(inlet_graph.render(500), [buffer[..500].to_vec()]);
     capture(&card, &buffer[..10]);
     let status = input.status();
     // Device frame 600 is the 501st the writer accepted.
-    assert_eq!(status.accepted_frame(Frame::new(600)), Some(500));
-    assert_eq!(status.accepted_frame(Frame::new(609)), Some(509));
-    assert_eq!(status.accepted_frame(Frame::new(610)), None);
+    assert_eq!(status.inlet_frame(Frame::new(600)), Some(500));
+    assert_eq!(status.inlet_frame(Frame::new(609)), Some(509));
+    assert_eq!(status.inlet_frame(Frame::new(610)), None);
 }
 
 #[test]
@@ -305,9 +305,9 @@ fn a_device_frame_counts_on_from_an_earlier_stream_of_the_writer() {
     let input = open(&card, 1, SampleFormat::F32, &[0], writer);
     capture(&card, &[0.5_f32; 10]);
     let status = input.status();
-    assert_eq!(status.accepted_frame(Frame::new(0)), Some(100));
-    assert_eq!(status.accepted_frame(Frame::new(9)), Some(109));
-    assert_eq!(status.accepted_frame(Frame::new(10)), None);
+    assert_eq!(status.inlet_frame(Frame::new(0)), Some(100));
+    assert_eq!(status.inlet_frame(Frame::new(9)), Some(109));
+    assert_eq!(status.inlet_frame(Frame::new(10)), None);
 }
 
 #[test]

@@ -128,7 +128,7 @@ impl ConnectionConfig {
         graph_rate: SampleRate,
     ) -> Result<(), ConnectionError> {
         if self.is_sample_rate_exact && stream_config.sample_rate != graph_rate {
-            return Err(ConnectionError::SampleRate {
+            return Err(ConnectionError::SampleRateMismatch {
                 device: stream_config.sample_rate,
                 graph: graph_rate,
             });
@@ -153,7 +153,7 @@ pub enum ConnectionError {
     /// The device does not have the sample rate of the graph, and
     /// [`ConnectionConfig::exact_sample_rate`] asks for it or the two cannot be converted.
     #[error("the device has {} Hz, and the graph {} Hz", .device.get(), .graph.get())]
-    SampleRate {
+    SampleRateMismatch {
         /// The rate that the device would have.
         device: SampleRate,
         /// The rate of the graph.
@@ -161,7 +161,7 @@ pub enum ConnectionError {
     },
     /// The channels of the device do not fit those of the graph.
     #[error("the device has {} channels, which do not fit the graph's {}", .device.count(), .graph.count())]
-    Channels {
+    ChannelMismatch {
         /// The channels of the device, or as many as [`ConnectionConfig::channels`] chooses.
         device: ChannelCount,
         /// The channels of the graph's best output, or of the inlet.
@@ -181,7 +181,7 @@ pub enum ConnectionError {
     NotClosed,
     /// The graph was built for offline rendering.
     #[error("a graph for offline rendering does not play on a device")]
-    Offline,
+    OfflineGraph,
 }
 
 impl From<StopError> for ConnectionError {
@@ -197,11 +197,13 @@ impl From<StopError> for ConnectionError {
 pub(crate) fn to_connection_error(kind: &OpenErrorKind) -> ConnectionError {
     match kind {
         OpenErrorKind::Device(error) => ConnectionError::Device(error.clone()),
-        OpenErrorKind::Rate { device, graph } => ConnectionError::SampleRate {
-            device: *device,
-            graph: *graph,
-        },
-        OpenErrorKind::Offline => ConnectionError::Offline,
+        OpenErrorKind::SampleRateMismatch { device, graph } => {
+            ConnectionError::SampleRateMismatch {
+                device: *device,
+                graph: *graph,
+            }
+        }
+        OpenErrorKind::OfflineGraph => ConnectionError::OfflineGraph,
         // A channel that is chosen twice, or that no stream can have.
         other => {
             let error = DeviceError::new(DeviceErrorKind::UnsupportedConfig);

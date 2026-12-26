@@ -56,10 +56,10 @@ impl Routing {
     /// use tutti_audio_device::tutti_buffers::ChannelCount;
     /// use tutti_audio_device::tutti_graph::NodeKey;
     ///
-    /// let routing = Routing::straight(NodeKey::new(1), ChannelCount::STEREO);
+    /// let routing = Routing::one_to_one(NodeKey::new(1), ChannelCount::STEREO);
     /// ```
     #[must_use]
-    pub fn straight(key: NodeKey, channels: ChannelCount) -> Self {
+    pub fn one_to_one(key: NodeKey, channels: ChannelCount) -> Self {
         // A `ChannelCount` is at most `u16::MAX`.
         (0..=u16::MAX)
             .take(channels.count())
@@ -131,7 +131,7 @@ impl Routing {
     ///
     /// The device channel is checked when the stream opens. The graph's side is not: while the
     /// graph has no output `key`, or that output has no channel `from`, the device channel is
-    /// silent and [`Status::unrouted`](crate::Status::unrouted) counts it.
+    /// silent and [`OutputStatus::unrouted`](crate::OutputStatus::unrouted) counts it.
     ///
     /// # Examples
     ///
@@ -164,10 +164,10 @@ impl Routing {
         for connection in &self.connections {
             let channel = connection.device_channel;
             let Some(is_taken) = is_taken.get_mut(usize::from(channel)) else {
-                return Err(OpenErrorKind::Channel { channel, channels });
+                return Err(OpenErrorKind::ChannelNotFound { channel, channels });
             };
             if std::mem::replace(is_taken, true) {
-                return Err(OpenErrorKind::Twice(channel));
+                return Err(OpenErrorKind::ChannelUsedTwice(channel));
             }
         }
         Ok(self.connections.clone())

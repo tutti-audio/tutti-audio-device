@@ -1,4 +1,4 @@
-//! What `Status` counts.
+//! What `OutputStatus` counts.
 
 use crate::fake::FakeCard;
 use crate::setup::{

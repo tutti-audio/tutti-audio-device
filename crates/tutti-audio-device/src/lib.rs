@@ -56,10 +56,10 @@
 //! instead of asking on a timer, use [`Output::with_notifier`].
 //!
 //! **To measure the stream** (delay, load, lost sound), read [`Output::status`] for a
-//! [`Status`] and [`Input::status`] for an [`InputStatus`].
+//! [`OutputStatus`] and [`Input::status`] for an [`InputStatus`].
 //!
-//! **To line something up with what is heard**, such as a cursor on screen or a change of
-//! tempo, use [`Status::heard_at`], [`Status::frame_at`] and [`Status::earliest_frame`].
+//! **To line something up with what is heard**, such as a cursor on screen or a change of tempo,
+//! use [`OutputStatus::heard_at`], [`OutputStatus::frame_at`] and [`OutputStatus::earliest_frame`].
 //!
 //! **To run without a sound card**, open a [`SilentDevice`]. For the tests of your program there is
 //! `TestDevice`, behind the `test-device` feature.
@@ -120,7 +120,7 @@ pub use output_connection::{GraphOutput, OutputClock, OutputConnection};
 pub use routing::Routing;
 pub use silent::SilentDevice;
 pub use stall::StallTimer;
-pub use status::{InputStatus, Status};
+pub use status::{InputStatus, OutputStatus};
 #[cfg(feature = "test-device")]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-device")))]
 pub use test_device::TestDevice;

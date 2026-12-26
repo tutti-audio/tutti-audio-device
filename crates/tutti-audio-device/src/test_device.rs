@@ -168,14 +168,20 @@ impl TestDevice {
     ///
     /// Returns `None` if no output is playing, and while its callback runs already.
     pub fn render(&self, frames: usize) -> Option<Vec<f32>> {
-        let (stream, called, latency) = self.begin_callback(Direction::Output)?;
+        let (stream, called_at, latency) = self.begin_callback(Direction::Output)?;
         let callback = lock(&self.0.output_callback)
             .as_ref()
             .map(|given| Arc::clone(&given.callback))?;
         let mut callback = callback.try_lock().ok()?;
         let mut buffer = vec![0.0; frames * stream.config.channels.channels().count()];
-        let heard = called + latency;
-        callback(&mut buffer, OutputTime { called, heard });
+        let heard_at = called_at + latency;
+        callback(
+            &mut buffer,
+            OutputTime {
+                called_at,
+                heard_at,
+            },
+        );
         self.advance_frames(frames, stream.config.sample_rate);
         Some(buffer)
     }
@@ -204,10 +210,16 @@ impl TestDevice {
         };
         // A buffer is handed over once its last frame is there.
         self.advance_frames(samples.len() / channels, stream.config.sample_rate);
-        let called = self.lock_state().now;
+        let called_at = self.lock_state().now;
         // Before the clock's start there is no time.
-        let recorded = now.checked_sub(latency).unwrap_or(Duration::MAX);
-        callback(samples, InputTime { called, recorded });
+        let recorded_at = now.checked_sub(latency).unwrap_or(Duration::MAX);
+        callback(
+            samples,
+            InputTime {
+                called_at,
+                recorded_at,
+            },
+        );
         true
     }
 
@@ -220,7 +232,7 @@ impl TestDevice {
     /// [plugged in](Self::plug_in) again.
     pub fn unplug(&self) {
         self.lock_state().is_unplugged = true;
-        self.report(DeviceErrorKind::NotAvailable);
+        self.report_error(DeviceErrorKind::NotAvailable);
     }
 
     /// Brings an [unplugged](Self::unplug) device back. Streams that were open stay lost.
@@ -242,7 +254,7 @@ impl TestDevice {
     /// Reports an error to the streams that are open, as the system does.
     ///
     /// After a [loss](DeviceErrorKind::is_loss) they do not go on.
-    pub fn report(&self, kind: DeviceErrorKind) {
+    pub fn report_error(&self, kind: DeviceErrorKind) {
         if kind.is_loss() {
             let mut state = self.lock_state();
             for direction in [Direction::Output, Direction::Input] {
@@ -258,7 +270,7 @@ impl TestDevice {
             .as_ref()
             .map(|given| given.reporter.clone());
         for reporter in [output, input].into_iter().flatten() {
-            reporter.error(DeviceError::new(kind));
+            reporter.report_error(DeviceError::new(kind));
         }
     }
 
