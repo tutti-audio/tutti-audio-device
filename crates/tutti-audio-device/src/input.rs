@@ -91,6 +91,7 @@ pub struct Input<F: Float> {
     /// The frames the writer had accepted when the stream took it.
     before: u64,
     latency_offset: Seconds,
+    config: StreamConfig,
 }
 
 impl<F: Float> core::fmt::Debug for Input<F> {
@@ -251,6 +252,7 @@ impl<F: Float> Input<F> {
             events,
             before,
             latency_offset: Seconds::new(0.0),
+            config,
         })
     }
 
@@ -287,6 +289,14 @@ impl<F: Float> Input<F> {
     /// ```
     pub fn pause(&self) -> Result<(), DeviceError> {
         self.stream.pause()
+    }
+
+    /// Returns the settings that the device was opened with.
+    ///
+    /// They are those given to `open`, without the buffer size if the device refused it.
+    #[must_use]
+    pub const fn config(&self) -> StreamConfig {
+        self.config
     }
 
     /// Returns the counts and timings of the stream so far.

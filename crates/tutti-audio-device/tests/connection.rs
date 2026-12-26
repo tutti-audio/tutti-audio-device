@@ -1,0 +1,1097 @@
+//! A connection goes from device to device by its rules, on a clock that the test moves.
+
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use tutti_audio_device::tutti_buffers::{ChannelCount, ChannelMap, SoundSystem};
+use tutti_audio_device::tutti_graph::{Float, Frame, Graph, NodeKey, SampleRate, Samples, Seconds};
+use tutti_audio_device::tutti_nodes_inlet::Inlet;
+use tutti_audio_device::web_time::Instant;
+use tutti_audio_device::{
+    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, DeviceErrorKind, DeviceId,
+    GraphOutput, InputConnection, OutputCallback, OutputClock, OutputConnection, OutputDevice,
+    Reporter, StopError, Stream, StreamConfig, TestDevice,
+};
+
+const SPEAKERS: NodeKey = NodeKey::new(1);
+
+/// The devices that are listed, which a test changes.
+type List = Arc<Mutex<Vec<TestDevice>>>;
+
+struct Rig {
+    connection: OutputConnection<f32>,
+    list: List,
+    /// How often the list was read.
+    looks: Arc<Mutex<usize>>,
+    now: Instant,
+    // Dropped after `connection`, which holds the renderer.
+    _graph: Graph<f32>,
+}
+
+fn ms(ms: u64) -> Duration {
+    Duration::from_millis(ms)
+}
+
+fn device(name: &str) -> TestDevice {
+    TestDevice::new(name)
+}
+
+fn rig(devices: &[&TestDevice], config: ConnectionConfig) -> Rig {
+    let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+    rig_with(devices, config, &[speakers])
+}
+
+fn rig_with(devices: &[&TestDevice], config: ConnectionConfig, outputs: &[GraphOutput]) -> Rig {
+    let mut parts = Graph::<f32>::builder().build().unwrap();
+    for output in outputs {
+        parts.graph.add_output(output.key, output.channels).unwrap();
+    }
+    parts.graph.commit().unwrap();
+    let list: List = Arc::new(Mutex::new(devices.iter().copied().cloned().collect()));
+    let looks = Arc::new(Mutex::new(0));
+    let (listed, counted) = (Arc::clone(&list), Arc::clone(&looks));
+    let find_devices = move || {
+        *counted.lock().unwrap() += 1;
+        listed.lock().unwrap().clone()
+    };
+    let outputs = outputs.to_vec();
+    Rig {
+        connection: OutputConnection::new(parts.renderer, outputs, config, find_devices),
+        list,
+        looks,
+        now: Instant::now(),
+        _graph: parts.graph,
+    }
+}
+
+impl Rig {
+    /// Lets `time` pass, in which the connection is polled when it asks to be and `device` asks for
+    /// sound all the time. Returns what happened.
+    fn run(&mut self, time: Duration, device: &[&TestDevice]) -> Vec<String> {
+        let end = self.now + time;
+        let mut events = Vec::new();
+        // Bounded, so that a connection that never waits fails the test.
+        for _ in 0..100_000 {
+            let next = self.connection.poll(self.now);
+            while let Some(event) = self.connection.next_event() {
+                events.push(match event {
+                    ConnectionEvent::Opened(device) => format!("opened {}", device.name),
+                    ConnectionEvent::Running => "running".into(),
+                    ConnectionEvent::NotOpened { name, .. } => format!("not {name}"),
+                    ConnectionEvent::Lost(error) => format!("lost: {error}"),
+                    ConnectionEvent::Notice(error) => format!("notice: {error}"),
+                    ConnectionEvent::Ended(error) => format!("ended: {error}"),
+                    _ => unreachable!(),
+                });
+            }
+            let Some(next) = next else { return events };
+            assert!(next >= self.now);
+            if next > end {
+                self.now = end;
+                return events;
+            }
+            let passed = next - self.now;
+            self.now = next;
+            for device in device {
+                let frames = (passed.as_secs_f64() * 48_000.0) as usize;
+                device.render(frames);
+            }
+        }
+        panic!("it asks to be polled all the time");
+    }
+
+    fn list(&self, devices: &[&TestDevice]) {
+        *self.list.lock().unwrap() = devices.iter().copied().cloned().collect();
+    }
+
+    fn name(&self) -> Option<&str> {
+        self.connection.device().map(|device| &*device.name)
+    }
+
+    fn looks(&self) -> usize {
+        *self.looks.lock().unwrap()
+    }
+}
+
+#[test]
+fn it_opens_the_best_device_and_starts_it_at_the_next_poll() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    assert_eq!(rig.connection.poll(rig.now), Some(rig.now));
+    let opened = rig.connection.next_event();
+    let Some(ConnectionEvent::Opened(open)) = opened else {
+        panic!("{opened:?}");
+    };
+    assert_eq!((&*open.name, open.id), ("a", Some(a.id())));
+    assert_eq!(open.config.buffer_size, Some(Samples::new(512)));
+    // Still silent, so that the app can send the graph its first patch.
+    assert_eq!((rig.connection.next_event(), a.render(1)), (None, None));
+    assert_eq!(rig.run(ms(1), &[]), ["running"]);
+    assert!(a.render(1).is_some());
+    assert_eq!(b.open_count(), 0);
+}
+
+#[test]
+fn the_next_device_plays_if_the_best_is_in_use_and_the_sound_is_left_alone() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    assert_eq!(rig.run(ms(10), &[&b]), ["not a", "opened b", "running"]);
+    // It would open now, but a try could interrupt the sound for nothing.
+    a.refuse_to_open(None);
+    assert_eq!(rig.run(ms(20_000), &[&b]), [""; 0]);
+    // At the start, and every two seconds.
+    assert_eq!(rig.looks(), 11);
+    // Until it was gone and is back.
+    rig.list(&[&b]);
+    assert_eq!(rig.run(ms(2_000), &[&b]), [""; 0]);
+    rig.list(&[&a, &b]);
+    assert_eq!(rig.run(ms(2_100), &[&a, &b]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_reopen_tries_a_device_that_did_not_open_again() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10), &[&b]);
+    a.refuse_to_open(None);
+    rig.connection.reopen(rig.now);
+    assert_eq!(rig.run(ms(50), &[&a, &b]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_better_device_that_is_plugged_in_plays_from_where_the_sound_ended() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&b], ConnectionConfig::new());
+    let clock = rig.connection.clock();
+    rig.run(ms(3_000), &[&b]);
+    rig.list(&[&a, &b]);
+    let events = rig.run(ms(1_500), &[&b]);
+    // It leaves no earlier than the sound has faded out.
+    assert_eq!(events, ["opened a", "running"]);
+    let frame = clock.rendered();
+    assert!(clock.status().unwrap().callbacks == 0 && frame > Frame::new(48_000));
+    a.render(480).unwrap();
+    assert_eq!(clock.rendered(), Frame::new(frame.get() + 480));
+    assert_eq!(rig.name(), Some("a"));
+}
+
+#[test]
+fn a_device_that_never_fades_out_is_left_in_the_end() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&b], ConnectionConfig::new());
+    rig.run(ms(100), &[&b]);
+    rig.list(&[&a, &b]);
+    rig.connection.reopen(rig.now);
+    // `b` asks for nothing any more.
+    assert_eq!(rig.run(ms(490), &[]), [""; 0]);
+    assert_eq!(rig.run(ms(20), &[]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_device_that_plays_goes_on_if_it_is_not_listed() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&b], ConnectionConfig::new());
+    rig.run(ms(10), &[&b]);
+    // As ASIO, which lists no driver while one is in use, or only others.
+    rig.list(&[]);
+    assert_eq!(rig.run(ms(5_000), &[&b]), [""; 0]);
+    rig.list(&[&a]);
+    assert_eq!(rig.run(ms(5_000), &[&b]), [""; 0]);
+}
+
+#[test]
+fn an_unplugged_device_is_replaced_at_once_and_comes_back() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10_000), &[&a]);
+    // The system still lists it for a while.
+    a.unplug();
+    let lost = "lost: the device failed";
+    let events = rig.run(ms(100), &[&b]);
+    assert_eq!(events, [lost, "not a", "opened b", "running"]);
+    rig.list(&[&b]);
+    assert_eq!(rig.run(ms(3_000), &[&b]), [""; 0]);
+    a.plug_in();
+    rig.list(&[&a, &b]);
+    assert_eq!(rig.run(ms(2_100), &[&a, &b]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_device_whose_settings_changed_is_opened_again_at_once() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(10_000), &[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    let events = rig.run(ms(60), &[&a]);
+    assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
+}
+
+#[test]
+fn without_a_device_it_waits_longer_each_time() {
+    let a = device("a");
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    let clock = rig.connection.clock();
+    let start = rig.now;
+    let mut tries = Vec::new();
+    for _ in 0..4_000 {
+        // Each try is a change of the reason, to see when it is.
+        let kinds = [DeviceErrorKind::Busy, DeviceErrorKind::Other];
+        a.refuse_to_open(kinds[tries.len() % 2]);
+        if !rig.run(ms(10), &[]).is_empty() {
+            tries.push((rig.now - start).as_millis() / 1_000);
+        }
+    }
+    // After 1, 2, 4, 8 and 8 seconds.
+    assert_eq!(tries, [0, 1, 3, 7, 15, 23, 31, 39]);
+    assert!(clock.status().is_none() && clock.frame_at(rig.now).is_none());
+    assert_eq!(clock.earliest_frame(Samples::new(5)), Frame::new(5));
+
+    // A new device does not wait for the next try.
+    let b = device("b");
+    rig.list(&[&a, &b]);
+    assert_eq!(rig.run(ms(2_000), &[&b]), ["not a", "opened b", "running"]);
+}
+
+#[test]
+fn a_device_that_is_lost_again_and_again_is_not_opened_all_the_time() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    for _ in 0..3_000 {
+        rig.run(ms(10), &[&a]);
+        a.report(DeviceErrorKind::Invalidated);
+    }
+    // At 0, again at once, and then at 1, 3, 7, 15 and 23 seconds.
+    assert_eq!(a.open_count(), 7);
+}
+
+#[test]
+fn a_device_that_does_not_start_is_no_device() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_play(DeviceErrorKind::Other);
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    let lost = "lost: the device failed";
+    let events = rig.run(ms(10), &[&b]);
+    assert_eq!(events, ["opened a", lost, "opened b", "running"]);
+    assert_eq!(a.open_count(), 1);
+}
+
+#[test]
+fn a_reason_is_reported_again_after_a_device_ran() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    for _ in 0..2 {
+        rig.run(ms(10_000), &[&a]);
+        a.drop_callbacks();
+        let events = rig.run(ms(60), &[&a]);
+        assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
+    }
+}
+
+#[test]
+fn a_reason_is_reported_once() {
+    let mut rig = rig(&[], ConnectionConfig::new());
+    assert_eq!(rig.run(ms(10_000), &[]), ["lost: there is no device"]);
+    let a = device("a").with_channels(ChannelMap::MONO);
+    rig.list(&[&a]);
+    let reason = "lost: the device has 1 channels, which do not fit the graph's 2";
+    assert_eq!(rig.run(ms(10_000), &[]), [reason]);
+}
+
+#[test]
+fn a_device_that_stops_asking_is_lost() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(5_000), &[&a]);
+    assert_eq!(rig.run(ms(1_900), &[]), [""; 0]);
+    let events = rig.run(ms(200), &[]);
+    assert_eq!(
+        events,
+        ["lost: the device has stopped", "opened a", "running"]
+    );
+}
+
+#[test]
+fn a_notice_does_not_interrupt() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(10), &[&a]);
+    a.report(DeviceErrorKind::Moved);
+    let events = rig.run(ms(100), &[&a]);
+    assert_eq!(events, ["notice: the sound moved to another device"]);
+}
+
+#[test]
+fn the_configuration_decides_how_a_device_is_opened() {
+    let rate = SampleRate::HZ_96000;
+    let a = device("a")
+        .with_sample_rates([rate])
+        .with_channels(ChannelMap::from(SoundSystem::Quad));
+    let config = ConnectionConfig::new()
+        .buffer_size(Samples::new(100))
+        .channels([2, 3]);
+    let mut rig = rig(&[&a], config.clone());
+    rig.run(ms(10), &[&a]);
+    let open = a.opened_output().unwrap();
+    // 100 frames of the graph at 48 kHz.
+    assert_eq!(open.buffer_size, Some(Samples::new(200)));
+    assert_eq!(open.sample_rate, rate);
+
+    // A correction of the delay needs no other stream.
+    let later = config.clone().latency_offset(Seconds::new(0.01));
+    rig.connection.set_config(later.clone(), rig.now);
+    assert_eq!(rig.run(ms(100), &[&a]), [""; 0]);
+    let latency = rig.connection.clock().status().unwrap().latency.unwrap();
+    assert!(latency >= ms(10));
+
+    rig.connection
+        .set_config(later.exact_sample_rate(), rig.now);
+    let reason = "lost: the device has 96000 Hz, and the graph 48000 Hz";
+    assert_eq!(rig.run(ms(100), &[&a]), [reason]);
+}
+
+#[test]
+fn the_best_output_that_the_device_has_the_channels_for_plays() {
+    let surround = ChannelMap::from(SoundSystem::Surround51);
+    let surround = GraphOutput::new(NodeKey::new(1), surround);
+    let stereo = GraphOutput::new(NodeKey::new(2), ChannelMap::STEREO);
+    let a = device("a");
+    let mut rig = rig_with(&[&a], ConnectionConfig::new(), &[surround, stereo]);
+    rig.run(ms(100), &[&a]);
+    // The stereo output exists, so nothing is without a sound.
+    assert_eq!(rig.connection.clock().status().unwrap().unrouted, 0);
+    let chosen = ConnectionConfig::new().channels([0, 1]);
+    let mut rig = rig_with(&[&a], chosen.clone(), &[surround, stereo]);
+    assert_eq!(rig.run(ms(100), &[&a]), ["opened a", "running"]);
+    let mut rig = rig_with(&[&a], chosen, &[surround]);
+    assert!(rig.run(ms(100), &[&a])[0].starts_with("lost: the device has 2 channels"));
+    let mut rig = rig_with(&[&a], ConnectionConfig::new(), &[surround]);
+    let reason = "lost: the device has 2 channels, which do not fit the graph's 6";
+    assert_eq!(rig.run(ms(100), &[&a]), [reason]);
+}
+
+#[test]
+fn stop_gives_the_renderer_back() {
+    let a = device("a");
+    let mut one = rig(&[&a], ConnectionConfig::new());
+    one.run(ms(100), &[&a]);
+    let clock = one.connection.clock();
+    let rendered = clock.rendered();
+    let renderer = one.connection.stop().unwrap();
+    assert_eq!(Frame::new(renderer.frames_rendered()), rendered);
+    assert!(a.opened_output().is_none() && clock.status().is_none());
+
+    // A connection with that renderer goes on from there.
+    let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+    let next = OutputConnection::new(
+        renderer,
+        [speakers],
+        ConnectionConfig::new(),
+        Vec::<TestDevice>::new,
+    );
+    assert_eq!(next.clock().rendered(), rendered);
+
+    let two = rig(&[&a], ConnectionConfig::new());
+    assert!(two.connection.stop().is_ok());
+}
+
+#[test]
+fn a_clock_does_not_keep_a_device_open() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    let clock = rig.connection.clock();
+    drop(rig);
+    assert!(a.opened_output().is_none() && clock.status().is_none());
+}
+
+#[test]
+fn a_backend_that_keeps_the_graph_ends_the_connection() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    let clock = rig.connection.clock();
+    let rendered = clock.rendered();
+    assert!(rendered > Frame::new(0));
+    a.keep_callbacks();
+    a.unplug();
+    let events = rig.run(ms(100), &[]);
+    assert_eq!(events, ["ended: the system did not close the device"]);
+    assert_eq!(rig.connection.poll(rig.now), None);
+    assert_eq!(clock.rendered(), rendered);
+    assert_eq!(rig.connection.stop().unwrap_err(), StopError::NotReturned);
+}
+
+/// The loop that the documentation shows: it reads the events only after a poll that asks for one
+/// more.
+#[test]
+fn a_loop_that_ends_with_the_connection_reads_why() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    a.keep_callbacks();
+    a.unplug();
+    let mut last = None;
+    while rig.connection.poll(rig.now).is_some() {
+        while let Some(event) = rig.connection.next_event() {
+            last = Some(event);
+        }
+    }
+    let ended = ConnectionEvent::Ended(ConnectionError::NotClosed);
+    assert_eq!(last, Some(ended));
+}
+
+#[test]
+fn a_better_device_that_never_asks_gives_way() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(60_000), &[&b]);
+    assert_eq!(
+        (rig.name(), a.open_count(), b.open_count()),
+        (Some("b"), 1, 1)
+    );
+}
+
+#[test]
+fn devices_that_never_ask_do_not_delay_one_that_works() {
+    let (a, b, c) = (device("a"), device("b"), device("c"));
+    let mut rig = rig(&[&a, &b, &c], ConnectionConfig::new());
+    // Two seconds for each.
+    rig.run(ms(4_500), &[&c]);
+    assert_eq!(
+        (rig.name(), a.open_count(), b.open_count()),
+        (Some("c"), 1, 1)
+    );
+    rig.run(ms(60_000), &[&c]);
+    assert_eq!((a.open_count(), b.open_count(), c.open_count()), (1, 1, 1));
+}
+
+#[test]
+fn a_device_that_is_lost_twice_comes_back() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(20_000), &[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    rig.run(ms(3_000), &[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    let events = rig.run(ms(100), &[&b]);
+    assert_eq!(events, ["lost: the device failed", "opened b", "running"]);
+    assert_eq!(rig.run(ms(3_000), &[&a, &b]), ["opened a", "running"]);
+}
+
+/// As a system that reports a change of the settings twice.
+#[test]
+fn a_device_that_is_lost_again_before_it_plays_comes_back() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(20_000), &[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    // It is open again, and does not run yet.
+    rig.connection.poll(rig.now).unwrap();
+    assert_eq!((rig.name(), a.open_count()), (Some("a"), 2));
+    a.report(DeviceErrorKind::Invalidated);
+    rig.run(ms(100), &[&b]);
+    assert_eq!(rig.name(), Some("b"));
+    assert_eq!(rig.run(ms(3_000), &[&a, &b]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_device_that_was_in_use_before_it_worked_is_opened_again_at_once() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(14_000), &[]);
+    a.refuse_to_open(None);
+    rig.run(ms(4_000), &[&a]);
+    assert_eq!(rig.name(), Some("a"));
+    rig.list(&[&a, &b]);
+    a.report(DeviceErrorKind::Invalidated);
+    let events = rig.run(ms(60), &[&a, &b]);
+    assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
+    // After the next loss it waits for one second, and not for eight.
+    rig.list(&[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    assert_eq!(rig.run(ms(900), &[&a]), ["lost: the device failed"]);
+    assert_eq!(rig.run(ms(200), &[&a]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_better_device_that_was_in_use_goes_before_a_new_one() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(6_900), &[]);
+    a.refuse_to_open(None);
+    rig.list(&[&a, &b]);
+    rig.run(ms(1_000), &[&a, &b]);
+    assert_eq!((rig.name(), b.open_count()), (Some("a"), 0));
+}
+
+#[test]
+fn a_device_that_is_back_interrupts_no_other_one_later() {
+    let (a, b, c) = (device("a"), device("b"), device("c"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10_000), &[&a]);
+    a.report(DeviceErrorKind::Invalidated);
+    rig.run(ms(1_000), &[&a]);
+    rig.list(&[&c, &a, &b]);
+    rig.run(ms(2_500), &[&a, &c]);
+    assert_eq!(rig.name(), Some("c"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    c.unplug();
+    rig.list(&[&a, &b]);
+    rig.run(ms(20_000), &[&b]);
+    assert_eq!((rig.name(), b.open_count()), (Some("b"), 1));
+}
+
+#[test]
+fn a_device_that_never_lasts_leaves_the_next_one_alone() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    for _ in 0..1_200 {
+        rig.run(ms(100), &[&a, &b]);
+        if rig.name() == Some("a") {
+            a.report(DeviceErrorKind::Invalidated);
+        }
+    }
+    // At once again after the first time, and then until the third failure.
+    assert_eq!((rig.name(), a.open_count()), (Some("b"), 4));
+}
+
+#[test]
+fn a_device_that_is_lost_before_it_plays_did_not_work() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&b], ConnectionConfig::new());
+    rig.run(ms(1_000), &[&b]);
+    rig.list(&[&a, &b]);
+    while rig.name() != Some("a") {
+        rig.connection.poll(rig.now).unwrap();
+        b.render(480);
+        rig.now += ms(10);
+    }
+    a.report(DeviceErrorKind::Invalidated);
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    rig.run(ms(20_000), &[&b]);
+    assert_eq!((rig.name(), b.open_count()), (Some("b"), 2));
+}
+
+/// As ASIO, which does not list a driver that is in use.
+#[test]
+fn a_device_that_is_not_listed_while_it_plays_is_not_opened_all_the_time() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    let other = device("other").with_channels(ChannelMap::MONO);
+    let end = rig.now + ms(60_000);
+    while rig.now < end {
+        rig.run(ms(100), &[&a]);
+        if rig.name().is_some() {
+            rig.list(&[&other]);
+            rig.run(ms(2_500), &[&a]);
+            rig.list(&[&a]);
+            a.report(DeviceErrorKind::Invalidated);
+        }
+    }
+    // It waits up to 8 seconds between them. Without that it would be opened 23 times.
+    assert!(a.open_count() <= 10, "{}", a.open_count());
+}
+
+#[test]
+fn a_device_that_does_not_start_is_lost_each_time() {
+    let a = device("a");
+    a.refuse_to_play(DeviceErrorKind::Other);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    let events = rig.run(ms(1_500), &[]);
+    let lost = "lost: the device failed";
+    assert_eq!(events, ["opened a", lost, "opened a", lost]);
+}
+
+#[test]
+fn only_a_better_device_is_reported_as_not_opened() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(10), &[]);
+    rig.list(&[&b, &a]);
+    assert_eq!(rig.run(ms(2_000), &[&b]), ["opened b", "running"]);
+}
+
+#[test]
+fn the_reason_is_that_of_the_best_device() {
+    let (a, b) = (device("a"), device("b").with_channels(ChannelMap::MONO));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    assert_eq!(rig.run(ms(40_000), &[]), ["lost: the device failed"]);
+
+    // Also if the other one is tried at other times.
+    let mut rig = self::rig(&[&a], ConnectionConfig::new());
+    assert_eq!(rig.run(ms(1_500), &[]), ["lost: the device failed"]);
+    rig.list(&[&a, &b]);
+    assert_eq!(rig.run(ms(40_000), &[]), [""; 0]);
+}
+
+#[test]
+fn a_device_that_was_unplugged_for_a_moment_comes_back() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10_000), &[&a]);
+    a.unplug();
+    rig.run(ms(100), &[&b]);
+    assert_eq!(rig.name(), Some("b"));
+    // Before the next look, so the list never was without it.
+    a.plug_in();
+    assert_eq!(rig.run(ms(2_100), &[&a, &b]), ["opened a", "running"]);
+}
+
+#[test]
+fn a_device_that_stays_lost_interrupts_the_next_one_once() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10_000), &[&a]);
+    // It stays in the list.
+    a.unplug();
+    rig.run(ms(60_000), &[&b]);
+    assert_eq!((rig.name(), b.open_count()), (Some("b"), 2));
+}
+
+#[test]
+fn failures_from_before_a_device_worked_do_not_count() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(30_000), &[]);
+    a.refuse_to_open(None);
+    rig.run(ms(20_000), &[&a]);
+    rig.list(&[&a, &b]);
+    for _ in 0..2 {
+        a.report(DeviceErrorKind::Invalidated);
+        let events = rig.run(ms(9_000), &[&a]);
+        assert_eq!(events, ["lost: the device failed", "opened a", "running"]);
+    }
+}
+
+#[test]
+fn a_list_that_is_empty_for_a_moment_does_not_interrupt() {
+    let (a, b) = (device("a"), device("b"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(10), &[&b]);
+    rig.list(&[]);
+    rig.run(ms(2_000), &[&b]);
+    rig.list(&[&a, &b]);
+    assert_eq!(rig.run(ms(10_000), &[&b]), [""; 0]);
+}
+
+#[test]
+fn a_change_before_the_device_runs_opens_it_again() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.connection.poll(rig.now).unwrap();
+    let config = ConnectionConfig::new().buffer_size(Samples::new(64));
+    rig.connection.set_config(config, rig.now);
+    assert_eq!(rig.run(ms(10), &[&a]), ["opened a", "opened a", "running"]);
+    let size = a.opened_output().unwrap().buffer_size;
+    assert_eq!(size, Some(Samples::new(64)));
+}
+
+#[test]
+fn a_device_with_a_long_buffer_is_not_lost() {
+    let a = device("a");
+    let config = ConnectionConfig::new().buffer_size(Samples::new(144_000));
+    let mut rig = rig(&[&a], config);
+    rig.run(ms(10), &[]);
+    a.render(144_000).unwrap();
+    // The next call is due after three seconds.
+    assert_eq!(rig.run(ms(3_000), &[]), [""; 0]);
+}
+
+#[test]
+fn a_correction_of_the_delay_holds_from_the_start() {
+    let a = device("a").with_latency(ms(5));
+    let config = ConnectionConfig::new().latency_offset(Seconds::new(0.1));
+    let mut rig = rig(&[&a], config);
+    rig.run(ms(100), &[&a]);
+    let latency = rig.connection.clock().status().unwrap().latency;
+    assert_eq!(latency, Some(ms(105)));
+}
+
+#[test]
+fn the_end_waits_for_the_fade() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    let before = rig.connection.clock().rendered().get();
+    let playing = a.clone();
+    let thread = thread::spawn(move || {
+        while playing.render(50).is_some() {
+            thread::sleep(ms(1));
+        }
+    });
+    let renderer = rig.connection.stop().unwrap();
+    thread.join().unwrap();
+    // It ends with the 5 ms of the fade, and not where a buffer of 50 frames does.
+    let rendered = renderer.frames_rendered() - before;
+    assert!(rendered >= 240 && rendered % 50 == 40, "{rendered}");
+}
+
+/// A [`TestDevice`] as some backends are: without an id, with stereo unless it is asked for more, and
+/// slow to start and to close.
+#[derive(Clone)]
+struct Odd {
+    device: TestDevice,
+    id: Option<DeviceId>,
+    /// What reads the time while the device starts and closes.
+    clock: Arc<Mutex<Option<OutputClock>>>,
+    panics: Arc<AtomicBool>,
+}
+
+impl Odd {
+    fn new(device: &TestDevice) -> Self {
+        Self {
+            device: device.clone(),
+            id: None,
+            clock: Arc::default(),
+            panics: Arc::default(),
+        }
+    }
+}
+
+struct OddStream {
+    stream: Box<dyn Stream>,
+    clock: Arc<Mutex<Option<OutputClock>>>,
+    panics: Arc<AtomicBool>,
+}
+
+impl OddStream {
+    /// Another thread gets an answer from the clock while the device is busy.
+    fn read_clock(&self) {
+        let Some(clock) = self.clock.lock().unwrap().clone() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(clock.rendered()));
+        let answer = receiver.recv_timeout(ms(5_000));
+        assert!(answer.is_ok_and(|frame| frame == Frame::new(4_800)));
+    }
+}
+
+impl Stream for OddStream {
+    fn play(&self) -> Result<(), DeviceError> {
+        assert!(!self.panics.load(Relaxed), "the backend panics");
+        self.read_clock();
+        self.stream.play()
+    }
+
+    fn pause(&self) -> Result<(), DeviceError> {
+        self.stream.pause()
+    }
+
+    fn now(&self) -> Duration {
+        self.stream.now()
+    }
+}
+
+impl Drop for OddStream {
+    fn drop(&mut self) {
+        // Not a second one while it unwinds, which would abort.
+        let is_first = !thread::panicking();
+        assert!(
+            !(is_first && self.panics.load(Relaxed)),
+            "the backend panics"
+        );
+        self.read_clock();
+    }
+}
+
+impl fmt::Display for Odd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.device.fmt(f)
+    }
+}
+
+impl OutputDevice for Odd {
+    fn output_id(&self) -> Option<DeviceId> {
+        self.id.clone()
+    }
+
+    fn output_config(&self, rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
+        let config = self.device.output_config(rate)?;
+        Ok(StreamConfig {
+            channels: ChannelMap::STEREO,
+            ..config
+        })
+    }
+
+    fn open_output<F: Float>(
+        &self,
+        config: StreamConfig,
+        callback: OutputCallback<F>,
+        reporter: Reporter,
+    ) -> Result<Box<dyn Stream>, DeviceError> {
+        let stream = self.device.open_output(config, callback, reporter)?;
+        Ok(Box::new(OddStream {
+            stream,
+            clock: Arc::clone(&self.clock),
+            panics: Arc::clone(&self.panics),
+        }))
+    }
+}
+
+fn listed(devices: &[&Odd]) -> Arc<Mutex<Vec<Odd>>> {
+    Arc::new(Mutex::new(devices.iter().copied().cloned().collect()))
+}
+
+/// A connection to `devices`, which are odd, and its graph.
+fn odd(
+    devices: Arc<Mutex<Vec<Odd>>>,
+    config: ConnectionConfig,
+) -> (OutputConnection<f32>, Graph<f32>) {
+    let mut parts = Graph::<f32>::builder().build().unwrap();
+    parts
+        .graph
+        .add_output(SPEAKERS, ChannelMap::STEREO)
+        .unwrap();
+    parts.graph.commit().unwrap();
+    let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+    let find_devices = move || devices.lock().unwrap().clone();
+    let connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
+    (connection, parts.graph)
+}
+
+#[test]
+fn a_clock_does_not_wait_for_a_device() {
+    let (a, b) = (Odd::new(&device("a")), Odd::new(&device("b")));
+    let (mut connection, _graph) = odd(listed(&[&a, &b]), ConnectionConfig::new());
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    a.device.render(4_800).unwrap();
+    for device in [&a, &b] {
+        *device.clock.lock().unwrap() = Some(connection.clock());
+    }
+    // The close of one, the start of the next and its close.
+    a.device.unplug();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    assert_eq!(connection.device().unwrap().name, "b");
+    connection.stop().unwrap();
+}
+
+#[test]
+fn devices_with_one_name_and_no_id_are_two() {
+    let (a, b) = (device("USB"), device("USB"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let devices = [&Odd::new(&a), &Odd::new(&b)];
+    let (mut connection, _graph) = odd(listed(&devices), ConnectionConfig::new());
+    connection.poll(Instant::now()).unwrap();
+    assert!(b.opened_output().is_some());
+}
+
+/// The second becomes the first when that is gone.
+#[test]
+fn a_better_device_is_found_after_one_with_the_same_name_is_gone() {
+    let (a, b, c) = (device("USB"), device("USB"), device("c"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let (one, two, three) = (Odd::new(&a), Odd::new(&b), Odd::new(&c));
+    let list = listed(&[&one, &two]);
+    let (mut connection, _graph) = odd(Arc::clone(&list), ConnectionConfig::new());
+    let now = Instant::now();
+    for passed in 0..60 {
+        if passed == 10 {
+            *list.lock().unwrap() = vec![three.clone(), two.clone()];
+        }
+        connection.poll(now + ms(100) * passed).unwrap();
+        b.render(4_800);
+        c.render(4_800);
+    }
+    assert!(c.opened_output().is_some());
+}
+
+/// A backend whose stream panics when it starts, in an app that catches that.
+#[test]
+fn a_panic_of_a_backend_ends_the_connection() {
+    let a = Odd::new(&device("a"));
+    let (mut connection, _graph) = odd(listed(&[&a]), ConnectionConfig::new());
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    a.panics.store(true, Relaxed);
+    let panic = catch_unwind(AssertUnwindSafe(|| connection.poll(now)));
+    assert!(panic.is_err());
+    assert_ended(&mut connection, now);
+}
+
+/// The next poll says that the connection is over, and is the last one.
+fn assert_ended(connection: &mut OutputConnection<f32>, now: Instant) {
+    connection.poll(now).unwrap();
+    let mut last = None;
+    while let Some(event) = connection.next_event() {
+        last = Some(event);
+    }
+    assert!(matches!(last, Some(ConnectionEvent::Ended(_))));
+    assert!(connection.device().is_none() && connection.poll(now).is_none());
+}
+
+#[test]
+fn a_panic_while_a_device_closes_ends_the_connection() {
+    let a = Odd::new(&device("a"));
+    let (mut connection, _graph) = odd(listed(&[&a]), ConnectionConfig::new());
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    a.panics.store(true, Relaxed);
+    connection.reopen(now);
+    // The sound never fades out, since the device asks for none.
+    let later = now + ms(600);
+    let panic = catch_unwind(AssertUnwindSafe(|| connection.poll(later)));
+    assert!(panic.is_err());
+    assert_ended(&mut connection, later);
+}
+
+#[test]
+fn devices_with_one_name_are_told_apart_by_their_ids() {
+    let (a, b) = (device("USB"), device("USB"));
+    a.refuse_to_open(DeviceErrorKind::Busy);
+    let with_id = |device, id: &str| Odd {
+        id: Some(DeviceId::new(id)),
+        ..Odd::new(device)
+    };
+    let (one, two) = (with_id(&a, "1"), with_id(&b, "2"));
+    let list = Arc::new(Mutex::new(vec![two.clone()]));
+    let (mut connection, _graph) = odd(Arc::clone(&list), ConnectionConfig::new());
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    // The first in the list is another one now, and better.
+    a.refuse_to_open(None);
+    *list.lock().unwrap() = vec![one, two];
+    for passed in 0..30 {
+        b.render(4_800);
+        connection.poll(now + ms(100) * passed).unwrap();
+    }
+    assert!(a.opened_output().is_some());
+}
+
+#[test]
+fn a_stream_gets_the_channels_that_were_chosen() {
+    let a = device("a").with_channels(ChannelMap::Discrete(ChannelCount::from_count(4)));
+    let config = ConnectionConfig::new().channels([2, 3]);
+    let (mut connection, _graph) = odd(listed(&[&Odd::new(&a)]), config);
+    connection.poll(Instant::now()).unwrap();
+    let open = a.opened_output().unwrap();
+    assert_eq!(open.channels.channels().count(), 4);
+}
+
+/// Whatever happens to the devices, the sound is back once they work, and then nothing interrupts it.
+#[test]
+fn the_sound_comes_back_after_anything() {
+    let mut random = 1_u32;
+    let mut next = |count: u32| {
+        // Numerical Recipes' generator. Its high bits are the better ones.
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) % count
+    };
+    for run in 0..20 {
+        let devices = [device("a"), device("b"), device("c")];
+        let all = [&devices[0], &devices[1], &devices[2]];
+        let mut rig = rig(&all, ConnectionConfig::new());
+        let clock = rig.connection.clock();
+        let mut rendered = clock.rendered();
+        for _ in 0..30 {
+            let device = all[next(3) as usize];
+            match next(10) {
+                0 => device.unplug(),
+                1 | 2 => device.plug_in(),
+                3 => device.refuse_to_open(DeviceErrorKind::Busy),
+                4 => device.refuse_to_play(DeviceErrorKind::Other),
+                5 => device.report(DeviceErrorKind::Invalidated),
+                6 => rig.list(&all[next(3) as usize..]),
+                7 => rig.connection.reopen(rig.now),
+                8 => device.drop_callbacks(),
+                _ => {
+                    device.refuse_to_open(None);
+                    device.refuse_to_play(None);
+                }
+            }
+            // Sometimes one of them never asks for sound.
+            let responsive = &all[next(2) as usize..];
+            rig.run(ms(u64::from(next(4_000))), responsive);
+            assert!(clock.rendered() >= rendered, "run {run}");
+            rendered = clock.rendered();
+        }
+        for device in all {
+            device.plug_in();
+            device.refuse_to_open(None);
+            device.refuse_to_play(None);
+        }
+        rig.list(&all);
+        // The longest wait is 8 seconds, and a device that waits longer than another can still
+        // interrupt that one once.
+        rig.run(ms(30_000), &all);
+        let events = rig.run(ms(60_000), &all);
+        assert_eq!(events, [""; 0], "run {run}");
+        assert!(rig.name().is_some(), "run {run}");
+    }
+}
+
+fn input(
+    devices: &[&TestDevice],
+    map: ChannelMap,
+    config: ConnectionConfig,
+) -> (InputConnection<f32>, impl Sized + use<>) {
+    let (node, writer) = Inlet::<f32>::new(map, Samples::new(48_000), SampleRate::HZ_48000);
+    let list: Vec<_> = devices.iter().copied().cloned().collect();
+    let find_devices = move || list.clone();
+    (InputConnection::new(writer, config, find_devices), node)
+}
+
+#[test]
+fn an_input_goes_to_the_next_device_and_the_inlet_counts_on() {
+    let (a, b) = (
+        device("a").with_channels(ChannelMap::MONO),
+        device("b").with_sample_rates([SampleRate::HZ_96000]),
+    );
+    let (mut connection, _node) = input(&[&a, &b], ChannelMap::STEREO, ConnectionConfig::new());
+    let clock = connection.clock();
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    // One channel, for both of the inlet.
+    assert!(a.record(&[0.5; 100]));
+    assert_eq!(clock.status().unwrap().frames, 100);
+    a.unplug();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    assert_eq!(connection.device().unwrap().name, "b");
+    assert!(b.record(&[0.5; 2_000]));
+    let status = clock.status().unwrap();
+    assert_eq!(status.accepted_frame(Frame::new(0)), Some(100));
+    let writer = connection.stop().unwrap();
+    assert_eq!(writer.accepted(), 100 + status.frames);
+    assert!(clock.status().is_none());
+}
+
+#[test]
+fn an_input_records_the_channels_that_were_chosen() {
+    let quad = ChannelMap::from(SoundSystem::Quad);
+    let a = device("a").with_channels(quad);
+    let config = ConnectionConfig::new().channels([3]);
+    let (mut connection, _node) = input(&[&a], ChannelMap::MONO, config);
+    connection.poll(Instant::now()).unwrap();
+    assert!(connection.device().is_some());
+
+    let (mut connection, _node) = input(
+        &[&a],
+        ChannelMap::from(SoundSystem::Surround51),
+        ConnectionConfig::new(),
+    );
+    connection.poll(Instant::now()).unwrap();
+    assert!(matches!(
+        connection.next_event(),
+        Some(ConnectionEvent::Lost(ConnectionError::Channels { .. }))
+    ));
+}

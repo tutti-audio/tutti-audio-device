@@ -193,6 +193,10 @@ impl fmt::Display for Device {
 }
 
 impl OutputDevice for Device {
+    fn output_id(&self) -> Option<DeviceId> {
+        self.id().cloned()
+    }
+
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         let device = self.for_output();
         let default = device.default_output_config().map_err(device_error)?;
@@ -221,6 +225,10 @@ impl OutputDevice for Device {
 }
 
 impl InputDevice for Device {
+    fn input_id(&self) -> Option<DeviceId> {
+        self.id().cloned()
+    }
+
     fn input_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         let device = self.for_input();
         let default = device.default_input_config().map_err(device_error)?;

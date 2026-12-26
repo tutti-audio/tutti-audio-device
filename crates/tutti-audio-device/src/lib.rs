@@ -5,8 +5,7 @@
 //! works with any device that implements [`OutputDevice`] or [`InputDevice`]. The devices of Linux,
 //! macOS, Windows and web browsers are in `tutti-cpal`.
 //!
-//! Which device to use, what to do when one goes away, and when to start and stop are up to
-//! your program.
+//! Which devices to use is up to your program. An [`OutputConnection`] goes from one to the next.
 //!
 //! # Quick start
 //!
@@ -44,6 +43,9 @@
 //! pushes what the device records into an *inlet*, a node of [`tutti_nodes_inlet`] through
 //! which sound from outside enters a graph. For a device that does not have the graph's sample
 //! rate, use [`Input::open_resampled`].
+//!
+//! **To keep playing while devices come and go**, use an [`OutputConnection`], and an
+//! [`InputConnection`] to record. They do the next two things for you.
 //!
 //! **To move to another device**, call [`Output::stop`], which returns the renderer, and open a
 //! new `Output` with it. Call [`Output::fade_out`] first, so that the sound does not
@@ -86,6 +88,7 @@ compile_error!(
      thread calls Renderer::render itself."
 );
 
+mod connection;
 mod device;
 mod error;
 mod events;
@@ -94,7 +97,9 @@ mod guard;
 mod home;
 mod id;
 mod input;
+mod input_connection;
 mod output;
+mod output_connection;
 mod resampler;
 mod routing;
 mod silent;
@@ -103,12 +108,15 @@ mod status;
 #[cfg(feature = "test-device")]
 mod test_device;
 
+pub use connection::{ConnectionConfig, ConnectionError, ConnectionEvent, OpenDevice};
 pub use device::{InputDevice, OutputDevice, Stream, StreamConfig};
 pub use error::{DeviceError, DeviceErrorKind, OpenError, OpenErrorKind, StopError};
 pub use events::{Event, Reporter};
 pub use id::DeviceId;
 pub use input::{Input, InputCallback, InputTime};
+pub use input_connection::{InputClock, InputConnection};
 pub use output::{Output, OutputCallback, OutputTime};
+pub use output_connection::{GraphOutput, OutputClock, OutputConnection};
 pub use routing::Routing;
 pub use silent::SilentDevice;
 pub use stall::StallTimer;

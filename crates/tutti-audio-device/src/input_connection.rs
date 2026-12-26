@@ -1,0 +1,272 @@
+//! An inlet that is fed by whichever device there is.
+
+use crate::connection::{
+    self, Connection, DeviceStream, FoundDevice, OpenFailure, OpenResult, Shared, lock,
+};
+use crate::{
+    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, Input, InputDevice,
+    InputStatus, OpenDevice, StopError,
+};
+use core::fmt;
+use std::sync::{Arc, Mutex};
+use tutti_graph::{Float, Seconds};
+use tutti_nodes_inlet::InletWriter;
+use web_time::Instant;
+
+/// A microphone or line input of a graph, which stays while devices come and go.
+///
+/// An [`Input`] is one open device. An `InputConnection` opens one, notices when it is gone, opens
+/// the next, and changes to a better one when it is plugged in. The inlet of the graph is silent
+/// while there is none.
+///
+/// It works as an [`OutputConnection`](crate::OutputConnection) does: a function gives the devices,
+/// the best first, and the same rules say which one records. A device at another sample rate than
+/// the inlet's is converted.
+///
+/// Without [`ConnectionConfig::channels`] the inlet gets the first channels of the device. A device
+/// with only one is recorded on all channels of the inlet, and one with fewer than the inlet has
+/// does not fit.
+///
+/// # Examples
+///
+/// Recording from `devices` until the program ends:
+///
+/// ```no_run
+/// use std::thread;
+/// use tutti_audio_device::tutti_nodes_inlet::InletWriter;
+/// use tutti_audio_device::web_time::Instant;
+/// use tutti_audio_device::{ConnectionConfig, InputConnection, InputDevice};
+///
+/// fn record<D: InputDevice + 'static>(
+///     writer: InletWriter<f32>,
+///     devices: impl FnMut() -> Vec<D> + Send + 'static,
+/// ) {
+///     let mut connection = InputConnection::new(writer, ConnectionConfig::new(), devices);
+///     while let Some(next) = connection.poll(Instant::now()) {
+///         while let Some(event) = connection.next_event() {
+///             println!("{event:?}");
+///         }
+///         thread::park_timeout(next.saturating_duration_since(Instant::now()));
+///     }
+/// }
+/// ```
+pub struct InputConnection<F: Float> {
+    connection: Connection<Input<F>>,
+}
+
+impl<F: Float + rubato::Sample> InputConnection<F> {
+    /// Creates a connection that opens its first device at the first [`poll`](Self::poll).
+    ///
+    /// `find_devices` is called on the thread that polls, which it may block. It must not panic.
+    #[must_use]
+    pub fn new<D, I>(
+        writer: InletWriter<F>,
+        config: ConnectionConfig,
+        mut find_devices: impl FnMut() -> I + Send + 'static,
+    ) -> Self
+    where
+        D: InputDevice + 'static,
+        I: IntoIterator<Item = D>,
+    {
+        let find_devices = move || {
+            let found = |device: D| FoundDevice {
+                id: device.input_id(),
+                name: device.to_string(),
+                open: Box::new(move |writer, config: &ConnectionConfig| {
+                    open(&device, writer, config)
+                }),
+            };
+            find_devices().into_iter().map(found).collect()
+        };
+        Self {
+            connection: Connection::new(writer, config, Box::new(find_devices)),
+        }
+    }
+}
+
+impl<F: Float> InputConnection<F> {
+    /// Does what there is to do at `now`, and returns when to call it again. Returns `None` after
+    /// it has reported that the connection [ended](ConnectionEvent::Ended).
+    ///
+    /// See [`OutputConnection::poll`](crate::OutputConnection::poll).
+    #[must_use = "it says when to poll again"]
+    pub fn poll(&mut self, now: Instant) -> Option<Instant> {
+        self.connection.poll(now)
+    }
+
+    /// Returns the next thing that happened, or `None` if there is nothing to read.
+    #[must_use]
+    pub fn next_event(&mut self) -> Option<ConnectionEvent> {
+        self.connection.next_event()
+    }
+
+    /// Returns the device that is open.
+    #[must_use]
+    pub const fn device(&self) -> Option<&OpenDevice> {
+        self.connection.device()
+    }
+
+    /// Returns a clock that says which frame was recorded when.
+    #[must_use]
+    pub fn clock(&self) -> InputClock
+    where
+        F: 'static,
+    {
+        InputClock(Arc::clone(self.connection.shared()) as Arc<dyn ReadInput>)
+    }
+
+    /// Changes the configuration, and opens the device again with it if it has to, at the calls of
+    /// [`poll`](Self::poll) that come next.
+    pub fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
+        self.connection.set_config(config, now);
+    }
+
+    /// Opens the best device again, also if it is the one that records or one that did not open.
+    ///
+    /// See [`OutputConnection::reopen`](crate::OutputConnection::reopen).
+    pub fn reopen(&mut self, now: Instant) {
+        self.connection.reopen(now);
+    }
+
+    /// Closes the device and returns the writer.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Input::stop`]. After [`ConnectionEvent::Ended`], the reason it ended.
+    pub fn stop(self) -> Result<InletWriter<F>, StopError> {
+        self.connection.stop()
+    }
+}
+
+impl<F: Float> fmt::Debug for InputConnection<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputConnection")
+            .field("device", &self.device())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Opens `device` for all channels of the inlet.
+fn open<F: Float + rubato::Sample>(
+    device: &impl InputDevice,
+    writer: InletWriter<F>,
+    config: &ConnectionConfig,
+) -> OpenResult<Input<F>> {
+    let graph = writer.sample_rate();
+    let inlet = writer.map().channels();
+    let chosen = device
+        .input_config(Some(graph))
+        .map_err(ConnectionError::from)
+        .and_then(|mut stream| {
+            config.check_rate(&stream, graph)?;
+            config.set_buffer_size(&mut stream, graph);
+            let count = stream.channels.channels();
+            let channels = match &config.channels {
+                Some(chosen) => {
+                    connection::ensure_channels(&mut stream, chosen);
+                    chosen.clone()
+                }
+                None if count.count() == 1 => vec![0; inlet.count()],
+                None => (0..u16::from(count.min(inlet))).collect(),
+            };
+            if channels.len() != inlet.count() {
+                return Err(ConnectionError::Channels {
+                    device: connection::channel_count(&channels),
+                    graph: inlet,
+                });
+            }
+            Ok((stream, channels))
+        });
+    let (stream, channels) = match chosen {
+        Ok(chosen) => chosen,
+        Err(error) => return Err(OpenFailure::new(error, writer)),
+    };
+    match Input::open_resampled(device, stream, &channels, writer) {
+        Ok(input) => {
+            let stream = input.config();
+            Ok((input, stream))
+        }
+        Err(refused) => {
+            let error = connection::to_connection_error(refused.kind());
+            Err(OpenFailure::new(error, refused.into_inner()))
+        }
+    }
+}
+
+impl<F: Float> DeviceStream for Input<F> {
+    type GraphEnd = InletWriter<F>;
+
+    fn play(&self) -> Result<(), DeviceError> {
+        Self::play(self)
+    }
+
+    fn stop(self) -> Result<InletWriter<F>, StopError> {
+        Self::stop(self)
+    }
+
+    fn is_closed(&self) -> bool {
+        Self::is_closed(self)
+    }
+
+    fn next_event(&self) -> Option<Event> {
+        Self::next_event(self)
+    }
+
+    fn callbacks(&self) -> u64 {
+        self.status().callbacks
+    }
+
+    // A recording that ends is not heard, so there is nothing to fade.
+    fn fade_out(&self) {}
+
+    fn is_silent(&self) -> bool {
+        true
+    }
+
+    fn set_latency_offset(&mut self, offset: Seconds) {
+        Self::set_latency_offset(self, offset);
+    }
+}
+
+/// What a clock reads, whatever the float of the graph.
+trait ReadInput: Send + Sync {
+    fn status(&self) -> Option<InputStatus>;
+}
+
+impl<F: Float> ReadInput for Mutex<Shared<Input<F>>> {
+    fn status(&self) -> Option<InputStatus> {
+        lock(self).stream.as_ref().map(Input::status)
+    }
+}
+
+/// Says which frame was recorded when, whichever device an [`InputConnection`] records from.
+///
+/// It comes from [`InputConnection::clock`]. All clones are one clock. A clock can be read on any
+/// thread but the audio thread, and does not keep the device open.
+#[derive(Clone)]
+pub struct InputClock(Arc<dyn ReadInput>);
+
+impl InputClock {
+    /// Returns the counts and timings of the device that is open, or `None` if none is.
+    ///
+    /// Its frames begin again with each device. [`InputStatus::accepted_frame`] gives the number
+    /// that the inlet has for one, which goes on.
+    #[must_use]
+    pub fn status(&self) -> Option<InputStatus> {
+        self.0.status()
+    }
+}
+
+impl fmt::Debug for InputClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputClock").finish_non_exhaustive()
+    }
+}
+
+const _: () = {
+    const fn is_send<T: Send>() {}
+    const fn is_sync<T: Sync>() {}
+    is_send::<InputConnection<f32>>();
+    is_send::<InputClock>();
+    is_sync::<InputClock>();
+};

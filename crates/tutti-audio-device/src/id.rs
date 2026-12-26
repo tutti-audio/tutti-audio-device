@@ -3,8 +3,8 @@ use std::fmt;
 /// The id of a device, to save in the settings of an app and find the device again.
 ///
 /// On most systems it stays the same when the device is unplugged and plugged in again, and after a
-/// restart of the computer. Android gives a device a new one each time it is connected. The text is the backend's and is not for users:
-/// show them the name of the device.
+/// restart of the computer. Android gives a device a new one each time it is connected. The text is
+/// the backend's and is not for users: show them the name of the device.
 ///
 /// With the `serde` feature it is saved as that text.
 ///

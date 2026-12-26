@@ -1,6 +1,6 @@
 //! What a backend implements: a device, its configuration and its stream.
 
-use crate::{DeviceError, InputCallback, OutputCallback, Reporter};
+use crate::{DeviceError, DeviceId, InputCallback, OutputCallback, Reporter};
 use core::fmt::Display;
 use std::time::Duration;
 use tutti_buffers::{ChannelMap, SampleFormat};
@@ -160,6 +160,13 @@ pub struct StreamConfig {
 /// }
 /// ```
 pub trait OutputDevice: Display {
+    /// Returns what the device is known by, if it has an id that stays the same.
+    ///
+    /// An [`OutputConnection`](crate::OutputConnection) finds a device again by it.
+    fn output_id(&self) -> Option<DeviceId> {
+        None
+    }
+
     /// Returns settings that the device accepts, at `sample_rate` if it can play at that rate.
     ///
     /// With `None`, or a rate it does not have, they are the ones the device prefers.
@@ -193,6 +200,13 @@ pub trait OutputDevice: Display {
 /// A backend implements it, and [`Input::open`](crate::Input::open) takes it. The device's
 /// [`Display`] is its name, to show to a user.
 pub trait InputDevice: Display {
+    /// Returns what the device is known by, if it has an id that stays the same.
+    ///
+    /// An [`InputConnection`](crate::InputConnection) finds a device again by it.
+    fn input_id(&self) -> Option<DeviceId> {
+        None
+    }
+
     /// Returns settings that the device accepts, at `sample_rate` if it can record at that rate.
     ///
     /// With `None`, or a rate it does not have, they are the ones the device prefers.
