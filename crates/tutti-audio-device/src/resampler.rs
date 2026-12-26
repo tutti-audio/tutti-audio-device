@@ -1,6 +1,6 @@
 //! Conversion from the graph's sample rate to the device's, and the other way round.
 
-use crate::fade::{Ramp, faded};
+use crate::fade::{Ramp, apply_fade};
 use crate::routing::Connection;
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{
@@ -213,7 +213,7 @@ impl<F: Float> Channels<'_, F> {
             let start = self.start + offset;
             let input = &mut self.input[index][start..start + values.len()];
             match fade {
-                Some((ramp, start)) => faded(values, input, ramp, start),
+                Some((ramp, start)) => apply_fade(values, input, ramp, start),
                 None => input.copy_from_slice(values),
             }
         }

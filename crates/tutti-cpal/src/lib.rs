@@ -30,7 +30,7 @@
 //!     let (sine, _controls) = Oscillator::new(OscillatorWave::Sine, Hz::new(440.0), amplitude);
 //!     // Keys are names you choose for the nodes and outputs of a graph.
 //!     let (oscillator, speaker) = (NodeKey::new(1), NodeKey::new(2));
-//!     let added = graph.add(oscillator, sine).map_err(|e| e.to_string())?;
+//!     let added = graph.add(oscillator, sine).map_err(|error| error.to_string())?;
 //!     let [sine_out] = added.audio_outputs().indices()?;
 //!     // Wire the sine to a one-channel output of the graph.
 //!     let output_port = graph.add_output(speaker, ChannelMap::MONO)?;

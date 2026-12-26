@@ -4,7 +4,7 @@ use crate::events::Reporter;
 use tutti_rt_panic::{Fuse, Fused, Payload};
 
 pub(crate) struct Guard {
-    fuse: Fuse,
+    panics: Fuse,
     /// Kept so that the audio thread does not free it: it goes with the callback's state.
     payload: Option<Payload>,
 }
@@ -12,14 +12,14 @@ pub(crate) struct Guard {
 impl Guard {
     pub(crate) fn new() -> Self {
         Self {
-            fuse: Fuse::new(),
+            panics: Fuse::new(),
             payload: None,
         }
     }
 
     /// Whether the work panicked.
-    pub(crate) fn is_blown(&self) -> bool {
-        self.fuse.is_blown()
+    pub(crate) fn has_panicked(&self) -> bool {
+        self.panics.is_blown()
     }
 
     /// Does `work` on `buffer`, which the caller has filled with `silence`. When it panics, the
@@ -31,7 +31,7 @@ impl Guard {
         report: &Reporter,
         work: impl FnOnce(&mut [T]),
     ) {
-        match self.fuse.run(|| work(&mut *buffer)) {
+        match self.panics.run(|| work(&mut *buffer)) {
             Fused::Ran(()) | Fused::Skipped => {}
             Fused::Panicked(payload) | Fused::AlsoPanicked(payload) => {
                 self.payload = Some(payload);
@@ -61,7 +61,7 @@ mod tests {
             panic!("in the callback");
         });
         assert_eq!(buffer, [0.0; 4]);
-        assert!(guard.is_blown());
+        assert!(guard.has_panicked());
         assert!(matches!(events.next_event(), Some(Event::Panicked)));
         assert!(events.next_event().is_none());
 
@@ -74,8 +74,8 @@ mod tests {
         let (notifiers, _tick) = Notifiers::new();
         let (notifier, mut listener) = notifiers.notifier();
         let mut notified = || {
-            let mut cx = Context::from_waker(Waker::noop());
-            pin!(listener.notified()).poll(&mut cx).is_ready()
+            let mut context = Context::from_waker(Waker::noop());
+            pin!(listener.notified()).poll(&mut context).is_ready()
         };
         let (report, events) = channel();
         events.notify_with(notifier);

@@ -19,9 +19,13 @@ fn a_440_hz_sine_at_minus_40_dbfs_reaches_the_speakers() {
         let plane = planes.plane(0);
         heard[offset.get()..][..plane.len()].copy_from_slice(plane);
     });
-    let peak = heard.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    let peak = heard
+        .iter()
+        .fold(0.0_f32, |peak, value| peak.max(value.abs()));
     assert!((peak - 0.01).abs() < 0.0001, "{peak}");
-    let rising = heard.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+    let rising = heard
+        .windows(2)
+        .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0);
     let cycles = rising.count();
     assert!((439..=440).contains(&cycles), "{cycles}");
     drop(renderer);

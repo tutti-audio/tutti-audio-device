@@ -54,7 +54,7 @@ pub struct ConnectionConfig {
     pub(crate) buffer_size: Option<Samples>,
     pub(crate) channels: Option<Vec<u16>>,
     pub(crate) latency_offset: Seconds,
-    pub(crate) exact_sample_rate: bool,
+    pub(crate) is_sample_rate_exact: bool,
 }
 
 impl ConnectionConfig {
@@ -65,7 +65,7 @@ impl ConnectionConfig {
             buffer_size: None,
             channels: None,
             latency_offset: Seconds::new(0.0),
-            exact_sample_rate: false,
+            is_sample_rate_exact: false,
         }
     }
 
@@ -105,7 +105,7 @@ impl ConnectionConfig {
     /// sound.
     #[must_use]
     pub const fn exact_sample_rate(mut self) -> Self {
-        self.exact_sample_rate = true;
+        self.is_sample_rate_exact = true;
         self
     }
 
@@ -122,7 +122,7 @@ impl ConnectionConfig {
         stream: &StreamConfig,
         graph: SampleRate,
     ) -> Result<(), ConnectionError> {
-        if self.exact_sample_rate && stream.sample_rate != graph {
+        if self.is_sample_rate_exact && stream.sample_rate != graph {
             return Err(ConnectionError::SampleRate {
                 device: stream.sample_rate,
                 graph,

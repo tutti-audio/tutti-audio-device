@@ -62,7 +62,10 @@ fn a_fade_out_ends_in_silence_and_the_graph_stops_there() {
         assert_eq!(status.next_frame, Frame::new(100 + FADE as u64));
         assert_eq!(status.frames, 100 + FADE as u64);
         // The cut callback is not the device's length.
-        let shortest = [period, 100 % period].into_iter().filter(|&n| n > 0).min();
+        let shortest = [period, 100 % period]
+            .into_iter()
+            .filter(|&frames| frames > 0)
+            .min();
         let first = listen(&rig.fake, 1, 1);
         assert_eq!(first, [0.0]);
         assert!(status.min_callback.get() >= shortest.unwrap().min(100));
@@ -165,9 +168,9 @@ fn the_frame_that_is_heard_stops_with_the_sound() {
     let now = Instant::now();
     assert_eq!(status.frame_at(now), Some(end));
     assert_eq!(status.frame_at(now + ms(500)), Some(end));
-    let ended = status.instant_of(end).unwrap();
+    let ended = status.heard_at(end).unwrap();
     assert!(now - ended >= ms(360) && now - ended < ms(500));
-    assert_eq!(status.instant_of(Frame::new(end.get() + 1)), None);
+    assert_eq!(status.heard_at(Frame::new(end.get() + 1)), None);
 
     // It does not go back when the sound goes on, though the next frame is heard in 100 ms.
     rig.output.play().unwrap();
@@ -334,7 +337,7 @@ fn a_stated_delay_can_be_corrected() {
 fn a_graph_plays_on_the_channels_that_were_chosen() {
     let map = ChannelMap::STEREO;
     let signal: Signal = Arc::new(|_, channel| if channel == 0 { 0.25 } else { 0.5 });
-    let routing = Routing::to_channels(speaker(), &[3, 2]);
+    let routing = Routing::with_channels(speaker(), &[3, 2]);
     let rig = play(map, signal, 4, SampleFormat::F32, routing);
     let mut buffer = [9.0_f32; 8];
     rig.call(&mut buffer);

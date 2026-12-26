@@ -105,7 +105,7 @@ fn each_inlet_channel_takes_its_device_channel() {
     let planes = mic.render(1000);
     let taken = |channel: usize| {
         (0..1000)
-            .map(|f| value(f * 3 + channel))
+            .map(|frame| value(frame * 3 + channel))
             .collect::<Vec<_>>()
     };
     assert_eq!(planes, [taken(2), taken(0)]);
@@ -125,7 +125,7 @@ fn every_format_arrives_as_the_graphs_float() {
     check(SampleFormat::I16, [0_i16, 16_384, -32_768], exact);
     check(
         SampleFormat::I24,
-        [0, 4_194_304, -8_388_608].map(|v| I24::new(v).unwrap()),
+        [0, 4_194_304, -8_388_608].map(|value| I24::new(value).unwrap()),
         exact,
     );
     check(SampleFormat::I32, [0_i32, 1 << 30, i32::MIN], exact);
@@ -263,7 +263,7 @@ fn a_capture_callback_does_not_allocate_or_free_even_once_its_inlet_is_gone() {
     fake.error(Error::new(ErrorKind::DeviceNotAvailable));
     assert!(matches!(input.next_event(), Some(Event::Lost(_))));
     fake.error(Error::new(ErrorKind::Xrun));
-    assert_eq!(input.status().xruns, 1);
+    assert_eq!(input.status().dropouts, 1);
 }
 
 #[test]
@@ -315,12 +315,12 @@ fn an_input_notifies_of_a_report_and_of_its_close() {
     let (notifiers, _tick) = tutti_rt_notify::Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
     let mut notified = || {
-        let mut cx = Context::from_waker(Waker::noop());
-        pin!(listener.notified()).poll(&mut cx).is_ready()
+        let mut context = Context::from_waker(Waker::noop());
+        pin!(listener.notified()).poll(&mut context).is_ready()
     };
     let (_mic, writer) = inlet(ChannelMap::MONO, 64);
     let fake = Fake::new();
-    let input = open(&fake, 1, SampleFormat::F32, &[0], writer).with_notify(notifier);
+    let input = open(&fake, 1, SampleFormat::F32, &[0], writer).with_notifier(notifier);
     assert!(notified());
     fake.error(Error::new(ErrorKind::DeviceNotAvailable));
     assert!(notified() && !input.is_closed());

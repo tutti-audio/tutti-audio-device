@@ -58,8 +58,8 @@ struct Shared {
     name: String,
     state: Mutex<State>,
     // Nothing here is locked while a callback runs but the callback, so that it can use the device.
-    output: Mutex<Option<Line<Render>>>,
-    input: Mutex<Option<Line<Capture>>>,
+    output: Mutex<Option<OpenCallback<Render>>>,
+    input: Mutex<Option<OpenCallback<Capture>>>,
 }
 
 struct State {
@@ -71,14 +71,14 @@ struct State {
     is_unplugged: bool,
     open_error: Option<DeviceErrorKind>,
     play_error: Option<DeviceErrorKind>,
-    keeps_callbacks: bool,
-    opened: usize,
-    output: Option<Open>,
-    input: Option<Open>,
+    is_keeping_callbacks: bool,
+    open_count: usize,
+    output: Option<OpenStream>,
+    input: Option<OpenStream>,
 }
 
 #[derive(Clone, Copy)]
-struct Open {
+struct OpenStream {
     /// Which stream it is, so that the end of an old one does not close a newer.
     number: usize,
     config: StreamConfig,
@@ -88,7 +88,7 @@ struct Open {
 }
 
 /// What a backend was given for a stream.
-struct Line<C> {
+struct OpenCallback<C> {
     callback: Arc<Mutex<C>>,
     reporter: Reporter,
 }
@@ -117,8 +117,8 @@ impl TestDevice {
                 is_unplugged: false,
                 open_error: None,
                 play_error: None,
-                keeps_callbacks: false,
-                opened: 0,
+                is_keeping_callbacks: false,
+                open_count: 0,
                 output: None,
                 input: None,
             }),
@@ -168,15 +168,15 @@ impl TestDevice {
     ///
     /// Returns `None` if no output is playing, and while its callback runs already.
     pub fn render(&self, frames: usize) -> Option<Vec<f32>> {
-        let (open, called, latency) = self.start(Direction::Output)?;
+        let (open, called, latency) = self.begin_callback(Direction::Output)?;
         let callback = lock(&self.0.output)
             .as_ref()
-            .map(|line| Arc::clone(&line.callback))?;
+            .map(|open| Arc::clone(&open.callback))?;
         let mut callback = callback.try_lock().ok()?;
         let mut buffer = vec![0.0; frames * open.config.channels.channels().count()];
         let heard = called + latency;
         callback(&mut buffer, OutputTime { called, heard });
-        self.pass(frames, open.config.sample_rate);
+        self.advance_frames(frames, open.config.sample_rate);
         Some(buffer)
     }
 
@@ -188,14 +188,14 @@ impl TestDevice {
     ///
     /// Panics if `samples` are not whole frames.
     pub fn record(&self, samples: &[f32]) -> bool {
-        let Some((open, now, latency)) = self.start(Direction::Input) else {
+        let Some((open, now, latency)) = self.begin_callback(Direction::Input) else {
             return false;
         };
         let channels = open.config.channels.channels().count();
         assert!(samples.len().is_multiple_of(channels), "whole frames");
         let callback = lock(&self.0.input)
             .as_ref()
-            .map(|line| Arc::clone(&line.callback));
+            .map(|open| Arc::clone(&open.callback));
         let Some(callback) = callback else {
             return false;
         };
@@ -203,7 +203,7 @@ impl TestDevice {
             return false;
         };
         // A buffer is handed over once its last frame is there.
-        self.pass(samples.len() / channels, open.config.sample_rate);
+        self.advance_frames(samples.len() / channels, open.config.sample_rate);
         let called = self.state().now;
         // Before the clock's start there is no time.
         let recorded = now.checked_sub(latency).unwrap_or(Duration::MAX);
@@ -253,10 +253,10 @@ impl TestDevice {
         }
         let output = lock(&self.0.output)
             .as_ref()
-            .map(|line| line.reporter.clone());
+            .map(|open| open.reporter.clone());
         let input = lock(&self.0.input)
             .as_ref()
-            .map(|line| line.reporter.clone());
+            .map(|open| open.reporter.clone());
         for reporter in [output, input].into_iter().flatten() {
             reporter.error(DeviceError::new(kind));
         }
@@ -267,7 +267,7 @@ impl TestDevice {
     ///
     /// Closing a stream then waits for up to five seconds.
     pub fn keep_callbacks(&self) {
-        self.state().keeps_callbacks = true;
+        self.state().is_keeping_callbacks = true;
     }
 
     /// Drops the callbacks, also those of streams that are open, as a system that ends without a
@@ -275,7 +275,7 @@ impl TestDevice {
     ///
     /// It ends [`keep_callbacks`](Self::keep_callbacks).
     pub fn drop_callbacks(&self) {
-        self.state().keeps_callbacks = false;
+        self.state().is_keeping_callbacks = false;
         let output = lock(&self.0.output).take();
         let input = lock(&self.0.input).take();
         drop((output, input));
@@ -296,7 +296,7 @@ impl TestDevice {
     /// Returns how many streams were opened, of both kinds.
     #[must_use]
     pub fn open_count(&self) -> usize {
-        self.state().opened
+        self.state().open_count
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -304,7 +304,7 @@ impl TestDevice {
     }
 
     /// The stream that plays or records, the time and the latency.
-    fn start(&self, direction: Direction) -> Option<(Open, Duration, Duration)> {
+    fn begin_callback(&self, direction: Direction) -> Option<(OpenStream, Duration, Duration)> {
         let mut state = self.state();
         let (now, latency) = (state.now, state.latency);
         let open = state.open(direction);
@@ -312,7 +312,7 @@ impl TestDevice {
         Some((*open, now, latency))
     }
 
-    fn pass(&self, frames: usize, rate: SampleRate) {
+    fn advance_frames(&self, frames: usize, rate: SampleRate) {
         self.advance(Duration::from_secs_f64(frames as f64 / rate.get()));
     }
 
@@ -346,9 +346,9 @@ impl TestDevice {
         if let Some(kind) = error {
             return Err(DeviceError::new(kind));
         }
-        state.opened += 1;
-        let number = state.opened;
-        *state.slot(direction) = Some(Open {
+        state.open_count += 1;
+        let number = state.open_count;
+        *state.slot(direction) = Some(OpenStream {
             number,
             config,
             is_playing: false,
@@ -363,14 +363,14 @@ impl TestDevice {
 }
 
 impl State {
-    fn slot(&mut self, direction: Direction) -> &mut Option<Open> {
+    fn slot(&mut self, direction: Direction) -> &mut Option<OpenStream> {
         match direction {
             Direction::Output => &mut self.output,
             Direction::Input => &mut self.input,
         }
     }
 
-    fn open(&mut self, direction: Direction) -> Option<&mut Open> {
+    fn open(&mut self, direction: Direction) -> Option<&mut OpenStream> {
         self.slot(direction).as_mut()
     }
 }
@@ -403,13 +403,13 @@ impl OutputDevice for TestDevice {
         reporter: Reporter,
     ) -> Result<Box<dyn Stream>, DeviceError> {
         let stream = self.open(Direction::Output, config)?;
-        let line = Line {
+        let open = OpenCallback {
             callback: Arc::new(Mutex::new(Box::new(move |buffer: &mut [f32], time| {
                 callback.render(buffer, time, |value: f32| value);
             }) as Render)),
             reporter,
         };
-        let old = lock(&self.0.output).replace(line);
+        let old = lock(&self.0.output).replace(open);
         // Outside the lock: it sends the graph back.
         drop(old);
         Ok(Box::new(stream))
@@ -432,13 +432,13 @@ impl InputDevice for TestDevice {
         reporter: Reporter,
     ) -> Result<Box<dyn Stream>, DeviceError> {
         let stream = self.open(Direction::Input, config)?;
-        let line = Line {
+        let open = OpenCallback {
             callback: Arc::new(Mutex::new(Box::new(move |buffer: &[f32], time| {
                 callback.capture(buffer, time, |value: f32| value);
             }) as Capture)),
             reporter,
         };
-        let old = lock(&self.0.input).replace(line);
+        let old = lock(&self.0.input).replace(open);
         drop(old);
         Ok(Box::new(stream))
     }
@@ -495,20 +495,20 @@ impl Drop for TestStream {
             return;
         }
         *slot = None;
-        let keeps = state.keeps_callbacks;
+        let is_keeping = state.is_keeping_callbacks;
         drop(state);
-        if keeps {
+        if is_keeping {
             return;
         }
         // Dropped outside the locks: it sends the graph back.
         match self.direction {
             Direction::Output => {
-                let line = lock(&self.device.0.output).take();
-                drop(line);
+                let open = lock(&self.device.0.output).take();
+                drop(open);
             }
             Direction::Input => {
-                let line = lock(&self.device.0.input).take();
-                drop(line);
+                let open = lock(&self.device.0.input).take();
+                drop(open);
             }
         }
     }

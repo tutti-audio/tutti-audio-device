@@ -81,10 +81,10 @@ impl Routing {
     /// use tutti_audio_device::Routing;
     /// use tutti_audio_device::tutti_graph::NodeKey;
     ///
-    /// let routing = Routing::to_channels(NodeKey::new(1), &[2, 3]);
+    /// let routing = Routing::with_channels(NodeKey::new(1), &[2, 3]);
     /// ```
     #[must_use]
-    pub fn to_channels(key: NodeKey, to: &[u16]) -> Self {
+    pub fn with_channels(key: NodeKey, to: &[u16]) -> Self {
         // A device has at most `u16::MAX` channels, so `resolve` refuses a longer list.
         let channels = (0..=u16::MAX).zip(to);
         channels.fold(Self::new(), |routing, (from, &to)| {
@@ -122,7 +122,7 @@ impl Routing {
     /// ```
     #[must_use]
     pub fn by_speaker(key: NodeKey, channels: ChannelMap, device: ChannelMap) -> Option<Self> {
-        let places = places(channels, device)?;
+        let places = match_channels(channels, device)?;
         let connect = |routing: Self, (from, to)| routing.connect(key, from, to);
         Some(places.into_iter().fold(Self::new(), connect))
     }
@@ -172,27 +172,27 @@ impl Routing {
 }
 
 /// Returns the channel of `device` for each of `channels`, or `None` if it has no place for one.
-fn places(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
+fn match_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
     let count = u16::from(channels.channels());
     let width = u16::from(device.channels());
-    let (Some(from), Some(to)) = (names(&channels), names(&device)) else {
+    let (Some(from), Some(to)) = (speaker_names(&channels), speaker_names(&device)) else {
         if channels == ChannelMap::MONO {
             return (width > 0).then(|| (0..width.min(2)).map(|to| (0, to)).collect());
         }
         return (count <= width).then(|| (0..count).map(|channel| (channel, channel)).collect());
     };
-    let index_of = |speaker| Some(to.iter().position(|&other| other == speaker)? as u16);
+    let find_index = |speaker| Some(to.iter().position(|&other| other == speaker)? as u16);
     if channels == ChannelMap::MONO {
-        let front = [Speaker::FrontLeft, Speaker::FrontRight].map(index_of);
+        let front = [Speaker::FrontLeft, Speaker::FrontRight].map(find_index);
         if let [Some(left), Some(right)] = front {
             return Some(vec![(0, left), (0, right)]);
         }
-        return Some(vec![(0, index_of(Speaker::FrontCenter)?)]);
+        return Some(vec![(0, find_index(Speaker::FrontCenter)?)]);
     }
     let place = |&speaker: &Speaker| {
         let other = speaker.counterpart();
         let other = other.filter(|other| !from.contains(other));
-        index_of(speaker).or_else(|| index_of(other?))
+        find_index(speaker).or_else(|| find_index(other?))
     };
     let places: Option<Vec<_>> = from.iter().map(place).collect();
     Some((0..).zip(places?).collect())
@@ -200,7 +200,7 @@ fn places(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
 
 /// Returns the speakers of `channels`, or `None` if one is not a speaker with a name. Several can
 /// be unassigned, so that is no name to find a channel by.
-fn names(channels: &ChannelMap) -> Option<&[Speaker]> {
+fn speaker_names(channels: &ChannelMap) -> Option<&[Speaker]> {
     match channels {
         ChannelMap::Speakers(speakers) if speakers.is_fully_named() => {
             let speakers = speakers.as_slice();
@@ -230,7 +230,7 @@ mod tests {
     /// The device channel of each channel.
     fn found(channels: ChannelMap, device: ChannelMap) -> Option<Vec<u16>> {
         Some(
-            places(channels, device)?
+            match_channels(channels, device)?
                 .into_iter()
                 .map(|(_, to)| to)
                 .collect(),

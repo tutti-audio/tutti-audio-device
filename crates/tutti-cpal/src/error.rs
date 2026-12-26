@@ -4,7 +4,7 @@ use tutti_audio_device::{DeviceError, DeviceErrorKind};
 
 /// Returns `error` with its message.
 // cpal gives no way to take the message out, and copying it allocates, maybe on the audio thread.
-// cpal made it there too, and the device has failed or changed by then. An xrun, which can come at
+// cpal made it there too, and the device has failed or changed by then. A dropout, which can come at
 // any time while it plays, is counted before it gets here.
 pub(crate) fn device_error(error: cpal::Error) -> DeviceError {
     use cpal::ErrorKind;

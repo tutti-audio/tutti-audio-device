@@ -14,7 +14,7 @@ const NOTICES: usize = 16;
 ///
 /// Read events with [`Output::next_event`](crate::Output::next_event) or
 /// [`Input::next_event`](crate::Input::next_event). Short glitches are not events; they are
-/// counted in [`Status::xruns`](crate::Status::xruns).
+/// counted in [`Status::dropouts`](crate::Status::dropouts).
 ///
 /// Up to 16 notices and one loss wait to be read. What arrives while there is no room is
 /// dropped and counted in [`Status::events_lost`](crate::Status::events_lost). The loss has its
@@ -86,7 +86,7 @@ impl Drop for Open {
 #[derive(Clone)]
 struct Shared {
     panicked: Arc<AtomicBool>,
-    xruns: SharedCounter<u64>,
+    dropouts: SharedCounter<u64>,
     events_lost: SharedCounter<u64>,
     notifier: Arc<OnceLock<Notifier>>,
 }
@@ -105,7 +105,7 @@ pub(crate) fn channel() -> (Reporter, Events) {
     let (notice_sender, notices) = sync_channel(NOTICES);
     let shared = Shared {
         panicked: Arc::new(AtomicBool::new(false)),
-        xruns: SharedCounter::new(),
+        dropouts: SharedCounter::new(),
         events_lost: SharedCounter::new(),
         notifier: Arc::new(OnceLock::new()),
     };
@@ -150,8 +150,8 @@ impl Reporter {
     }
 
     /// Counts a glitch: the device needed sound, or room for it, that was not there in time.
-    pub fn xrun(&self) {
-        self.shared.xruns.add(1);
+    pub fn dropout(&self) {
+        self.shared.dropouts.add(1);
     }
 
     /// The callback panicked.
@@ -208,8 +208,8 @@ impl Events {
         self.shared.notify();
     }
 
-    pub(crate) fn xruns(&self) -> u64 {
-        self.shared.xruns.get()
+    pub(crate) fn dropouts(&self) -> u64 {
+        self.shared.dropouts.get()
     }
 
     pub(crate) fn events_lost(&self) -> u64 {

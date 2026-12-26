@@ -297,7 +297,7 @@ fn the_times_include_the_delay() {
         0.010 + delay(44_100) / GRAPH
     ));
     // The clock of the stream is at zero.
-    let start = status.instant_of(Frame::new(0)).unwrap();
+    let start = status.heard_at(Frame::new(0)).unwrap();
     let ahead = Duration::from_secs_f64(0.110 + delay(44_100) / GRAPH);
     let margin = Duration::from_micros(1);
     assert!(before + ahead - margin <= start && start <= after + ahead + margin);

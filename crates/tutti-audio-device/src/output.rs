@@ -1,12 +1,12 @@
 //! A graph playing on an output device.
 
+use crate::callback_state::{self, CallbackState, CallbackStateSlot};
 use crate::events::{self, Events, Reporter};
-use crate::fade::{self, Fade, FadeControl, Ramp, faded};
+use crate::fade::{self, Fade, FadeControl, Ramp, apply_fade};
 use crate::guard::Guard;
-use crate::home::{self, Home, Lodging};
 use crate::resampler::{MAX_FRAMES, Resampler};
 use crate::routing::Connection;
-use crate::status::{self, CallbackSize, Readings, Status, Tally};
+use crate::status::{self, CallbackSize, Status, StatusReader, StatusWriter};
 use crate::{
     DeviceError, DeviceErrorKind, Event, OpenError, OpenErrorKind, OutputDevice, Routing,
     StopError, Stream, StreamConfig,
@@ -82,8 +82,8 @@ pub struct Output<F: Float> {
     // First: the stream's callback goes before the channels it sends through.
     stream: Box<dyn Stream>,
     // The renderer comes back here, and is freed with `Output`.
-    home: Home<Render<F>>,
-    readings: Readings,
+    callback_state: CallbackState<Render<F>>,
+    status_reader: StatusReader,
     events: Events,
     fade: FadeControl,
     latency_offset: Seconds,
@@ -216,16 +216,16 @@ impl<F: Float> Output<F> {
             resampler => resampler.flatten(),
         };
         let opened = with_buffer_size(config, |config| {
-            let (home, lodging) = home::channel();
+            let (callback_state, slot) = callback_state::channel();
             let (reporter, events) = events::channel();
             let callback = OutputCallback {
-                lodging,
+                slot,
                 reporter: reporter.clone(),
             };
             let stream = device.open_output(config, callback, reporter)?;
-            Ok((stream, home, events))
+            Ok((stream, callback_state, events))
         });
-        let (config, (stream, mut home, events)) = match opened {
+        let (config, (stream, mut callback_state, events)) = match opened {
             Ok(opened) => opened,
             Err(error) => return Err(OpenError::new(OpenErrorKind::Device(error), renderer)),
         };
@@ -233,13 +233,16 @@ impl<F: Float> Output<F> {
         let buffer = match stream.buffer_size().or(config.buffer_size) {
             Some(frames) => {
                 let frames = frames.get();
-                resampler.as_ref().map_or(frames, |r| r.max_frames(frames))
+                resampler
+                    .as_ref()
+                    .map_or(frames, |resampler| resampler.max_frames(frames))
             }
             None => graph.max_block().samples().get(),
         };
-        let (tally, readings) = status::tally(rate, renderer.frames_rendered(), buffer);
-        let is_cut = renderer.frames_rendered() > 0;
-        let (fade_control, fade) = fade::channel(rate.get(), is_cut);
+        let (status_writer, status_reader) =
+            status::status_channel(rate, renderer.frames_rendered(), buffer);
+        let is_faded_in = renderer.frames_rendered() > 0;
+        let (fade_control, fade) = fade::channel(rate.get(), is_faded_in);
         let render = Render {
             renderer,
             connections,
@@ -248,10 +251,10 @@ impl<F: Float> Output<F> {
             graph_rate: rate.get(),
             resampler,
             fade,
-            tally,
+            status_writer,
             guard: Guard::new(),
         };
-        if let Err(render) = home.send(render) {
+        if let Err(render) = callback_state.send(render) {
             // A backend that took the callback and dropped it has no stream to speak of.
             let error = DeviceError::new(DeviceErrorKind::Invalidated);
             return Err(OpenError::new(
@@ -261,8 +264,8 @@ impl<F: Float> Output<F> {
         }
         Ok(Self {
             stream,
-            home,
-            readings,
+            callback_state,
+            status_reader,
             events,
             fade: fade_control,
             latency_offset: Seconds::new(0.0),
@@ -290,14 +293,14 @@ impl<F: Float> Output<F> {
     ///
     /// fn report(output: &Output<f32>) {
     ///     let status = output.status();
-    ///     println!("{} frames played, {} glitches", status.frames, status.xruns);
+    ///     println!("{} frames played, {} glitches", status.frames, status.dropouts);
     /// }
     /// ```
     #[must_use]
     pub fn status(&self) -> Status {
-        let mut status = self.readings.read(self.stream.now(), Instant::now());
+        let mut status = self.status_reader.read(self.stream.now(), Instant::now());
         status.add_latency(self.latency_offset);
-        status.xruns = self.events.xruns();
+        status.dropouts = self.events.dropouts();
         status.events_lost = self.events.events_lost();
         status
     }
@@ -306,7 +309,7 @@ impl<F: Float> Output<F> {
     ///
     /// A panic of the callback comes first, then the loss of the stream, then the oldest notice.
     /// The call never waits. Call it regularly until it returns `None`, or use
-    /// [`with_notify`](Self::with_notify) to be woken. [`Event`] has an example.
+    /// [`with_notifier`](Self::with_notifier) to be woken. [`Event`] has an example.
     #[must_use]
     pub fn next_event(&self) -> Option<Event> {
         self.events.next_event()
@@ -343,7 +346,7 @@ impl<F: Float> Output<F> {
     /// [closes](Self::is_closed), and once during this call, for anything reported earlier.
     ///
     /// Several reports can arrive as one wake-up, so read until `next_event` returns `None` each
-    /// time. An [xrun](crate::Status::xruns) is only counted and does not notify. See
+    /// time. A [dropout](crate::Status::dropouts) is only counted and does not notify. See
     /// [`tutti_rt_notify`] for how to wait on a notifier.
     ///
     /// # Panics
@@ -358,7 +361,7 @@ impl<F: Float> Output<F> {
     ///
     /// async fn events(output: Output<f32>, notifiers: &Notifiers) {
     ///     let (notifier, mut listener) = notifiers.notifier();
-    ///     let output = output.with_notify(notifier);
+    ///     let output = output.with_notifier(notifier);
     ///     loop {
     ///         listener.notified().await;
     ///         let closed = output.is_closed();
@@ -372,7 +375,7 @@ impl<F: Float> Output<F> {
     /// }
     /// ```
     #[must_use]
-    pub fn with_notify(self, notifier: Notifier) -> Self {
+    pub fn with_notifier(self, notifier: Notifier) -> Self {
         self.events.notify_with(notifier);
         self
     }
@@ -427,7 +430,7 @@ impl<F: Float> Output<F> {
     /// }
     /// ```
     pub fn fade_out(&self) {
-        self.fade.want_silence();
+        self.fade.request_silence();
     }
 
     /// Returns `true` once the sound has [faded out](Self::fade_out) and the last of it was heard.
@@ -438,9 +441,9 @@ impl<F: Float> Output<F> {
     /// gone or was not started, so do not wait for it without an end.
     #[must_use]
     pub fn is_silent(&self) -> bool {
-        let silent_from = self.fade.silent_from();
-        silent_from
-            .is_some_and(|time| self.stream.now() >= status::longer(time, self.latency_offset))
+        let silent_at = self.fade.silent_at();
+        silent_at
+            .is_some_and(|time| self.stream.now() >= status::add_offset(time, self.latency_offset))
     }
 
     /// Stops the stream and returns the renderer, so that another stream can be opened with it.
@@ -470,11 +473,13 @@ impl<F: Float> Output<F> {
     /// ```
     pub fn stop(self) -> Result<Renderer<F>, StopError> {
         let Self {
-            stream, mut home, ..
+            stream,
+            mut callback_state,
+            ..
         } = self;
         drop(stream);
-        let render = home.take().ok_or(StopError::NotReturned)?;
-        if render.guard.is_blown() {
+        let render = callback_state.take().ok_or(StopError::NotReturned)?;
+        if render.guard.has_panicked() {
             return Err(StopError::Panicked);
         }
         Ok(render.renderer)
@@ -491,7 +496,7 @@ impl<F: Float> Output<F> {
     ///
     /// Returns the backend's error if it cannot start the stream.
     pub fn play(&self) -> Result<(), DeviceError> {
-        self.fade.want_sound(|| self.stream.play())
+        self.fade.resume_sound(|| self.stream.play())
     }
 
     /// Pauses playing; [`play`](Self::play) resumes it.
@@ -537,7 +542,7 @@ struct Render<F: Float> {
     /// If the device has another sample rate than the graph.
     resampler: Option<Resampler<F>>,
     fade: Fade,
-    tally: Tally,
+    status_writer: StatusWriter,
     guard: Guard,
 }
 
@@ -559,7 +564,7 @@ impl<F: Float> Render<F> {
             graph_rate,
             resampler,
             fade,
-            tally,
+            status_writer,
             guard,
         } = self;
         let width = (*width).max(1);
@@ -590,7 +595,7 @@ impl<F: Float> Render<F> {
             CallbackSize::Cut
         };
         // Before anything renders, so that a reading never names a frame already claimed.
-        tally.start(renderer.frames_rendered(), frames, size, timing);
+        status_writer.start(renderer.frames_rendered(), frames, size, timing);
         let (mut clipped, mut unrouted) = (0, 0);
         guard.run(data, to_device(T::SILENCE), report, |data| {
             let mut routed = Routed::new(connections, renderer);
@@ -628,7 +633,7 @@ impl<F: Float> Render<F> {
             }
         });
         let budget = device_frames as f64 / *rate;
-        tally.finish(budget, began.elapsed(), clipped, unrouted);
+        status_writer.finish(budget, began.elapsed(), clipped, unrouted);
     }
 }
 
@@ -664,7 +669,11 @@ impl<'a> Routed<'a> {
         if self.block.0 != Some(offset) {
             self.block = (Some(offset), 0);
         }
-        for connection in self.connections.iter().filter(|c| c.key == key) {
+        for connection in self
+            .connections
+            .iter()
+            .filter(|connection| connection.key == key)
+        {
             let Some(plane) = planes.get_plane(connection.from) else {
                 continue;
             };
@@ -710,7 +719,7 @@ fn write<F: Float, T: Sample, D: Copy>(
         let values = match fade {
             Some((ramp, start)) => {
                 let buffer = &mut buffer[..values.len()];
-                faded(values, buffer, ramp, start + chunk * CHUNK);
+                apply_fade(values, buffer, ramp, start + chunk * CHUNK);
                 &*buffer
             }
             None => values,
@@ -766,7 +775,7 @@ pub struct OutputTime {
 /// A backend gets one in [`OutputDevice::open_output`], and calls [`render`](Self::render) for each
 /// buffer that the device needs. Dropping it gives the renderer back to the [`Output`].
 pub struct OutputCallback<F: Float> {
-    lodging: Lodging<Render<F>>,
+    slot: CallbackStateSlot<Render<F>>,
     reporter: Reporter,
 }
 
@@ -794,7 +803,7 @@ impl<F: Float> OutputCallback<F> {
     ) {
         let _scope = RealtimeScope::enter();
         data.fill(to_device(T::SILENCE));
-        if let Some(render) = self.lodging.get() {
+        if let Some(render) = self.slot.get() {
             render.render(data, time, to_device, &self.reporter);
         }
     }

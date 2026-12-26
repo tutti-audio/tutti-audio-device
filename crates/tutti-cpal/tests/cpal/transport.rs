@@ -54,7 +54,10 @@ impl Rig {
 
     /// The first frame at or after `from` that is not silent.
     fn onset(&self, from: usize) -> usize {
-        from + self.heard[from..].iter().position(|&s| s != 0.0).unwrap()
+        from + self.heard[from..]
+            .iter()
+            .position(|&value| value != 0.0)
+            .unwrap()
     }
 }
 
@@ -98,9 +101,9 @@ fn a_command_takes_effect_one_callback_after_the_newest_frame() {
 fn an_app_that_ticks_can_send_more_commands_than_the_queue_holds() {
     let mut rig = Rig::new();
     let region = LoopRegion::new(Beat::new(0.0), Beat::new(4.0)).unwrap();
-    for n in 0..100 {
+    for number in 0..100 {
         let command = Command::Loop {
-            region: (n % 2 == 0).then_some(region),
+            region: (number % 2 == 0).then_some(region),
             at: At::NextBlock,
         };
         rig.player.send(command).unwrap();

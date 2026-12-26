@@ -39,9 +39,9 @@ pub(crate) fn patch(rate: SampleRate) -> Result<Patch, Box<dyn Error>> {
     );
     let (gain, _controls) = Gain::new(ChannelMap::MONO, Db::new(-20.0));
     let (mic, level) = (NodeKey::new(1), NodeKey::new(2));
-    let added = graph.add(mic, inlet).map_err(|e| e.to_string())?;
+    let added = graph.add(mic, inlet).map_err(|error| error.to_string())?;
     let [mic_out] = added.audio_outputs().indices()?;
-    let added = graph.add(level, gain).map_err(|e| e.to_string())?;
+    let added = graph.add(level, gain).map_err(|error| error.to_string())?;
     // A gain's second input moves its level.
     let [level_in, _control] = added.audio_inputs().indices()?;
     let [level_out] = added.audio_outputs().indices()?;

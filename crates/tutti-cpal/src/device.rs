@@ -1,7 +1,7 @@
 //! A device of cpal as one that `tutti-audio-device` plays on and records from.
 
 use crate::error::device_error;
-use crate::format::{self, DeviceSample, WithSample, with_format};
+use crate::format::{self, DeviceSample, FormatVisitor, visit_format};
 use crate::list;
 use crate::speakers::channel_map;
 use core::fmt;
@@ -65,7 +65,7 @@ impl Device {
     /// ```
     #[must_use]
     pub fn new(device: cpal::Device) -> Self {
-        let id = list::id_of(&device);
+        let id = list::device_id(&device);
         Self {
             device,
             id,
@@ -389,9 +389,9 @@ fn open<B>(
     build: B,
 ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError>
 where
-    B: WithSample<Output = Result<cpal::Stream, cpal::Error>>,
+    B: FormatVisitor<Output = Result<cpal::Stream, cpal::Error>>,
 {
-    let stream = with_format(config.format, build)
+    let stream = visit_format(config.format, build)
         .ok_or_else(|| DeviceError::new(DeviceErrorKind::UnsupportedConfig))?;
     Ok(Box::new(Stream(stream.map_err(device_error)?)))
 }
@@ -426,7 +426,7 @@ fn since_start(instant: cpal::StreamInstant) -> Duration {
 /// Gives what cpal reports to `reporter`.
 fn report(reporter: Reporter) -> impl FnMut(cpal::Error) + Send + 'static {
     move |error| match error.kind() {
-        cpal::ErrorKind::Xrun => reporter.xrun(),
+        cpal::ErrorKind::Xrun => reporter.dropout(),
         _ => reporter.error(device_error(error)),
     }
 }
@@ -439,10 +439,10 @@ struct BuildOutput<'a, F: Float> {
     reporter: Reporter,
 }
 
-impl<F: Float> WithSample for BuildOutput<'_, F> {
+impl<F: Float> FormatVisitor for BuildOutput<'_, F> {
     type Output = Result<cpal::Stream, cpal::Error>;
 
-    fn with<D: DeviceSample>(self) -> Self::Output {
+    fn visit<D: DeviceSample>(self) -> Self::Output {
         let mut callback = self.callback;
         self.device.build_output_stream::<D, _, _>(
             self.config,
@@ -452,7 +452,7 @@ impl<F: Float> WithSample for BuildOutput<'_, F> {
                     called: since_start(at.callback),
                     heard: since_start(at.playback),
                 };
-                callback.render(data, time, D::from_tutti);
+                callback.render(data, time, D::from_value);
             },
             report(self.reporter),
             None,
@@ -468,10 +468,10 @@ struct BuildInput<'a, F: Float> {
     reporter: Reporter,
 }
 
-impl<F: Float> WithSample for BuildInput<'_, F> {
+impl<F: Float> FormatVisitor for BuildInput<'_, F> {
     type Output = Result<cpal::Stream, cpal::Error>;
 
-    fn with<D: DeviceSample>(self) -> Self::Output {
+    fn visit<D: DeviceSample>(self) -> Self::Output {
         let mut callback = self.callback;
         self.device.build_input_stream::<D, _, _>(
             self.config,
@@ -481,7 +481,7 @@ impl<F: Float> WithSample for BuildInput<'_, F> {
                     called: since_start(at.callback),
                     recorded: since_start(at.capture),
                 };
-                callback.capture(data, time, D::to_tutti);
+                callback.capture(data, time, D::to_value);
             },
             report(self.reporter),
             None,
