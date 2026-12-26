@@ -39,7 +39,7 @@
 //!
 //!     // Play that one channel on the first two device channels: left and right.
 //!     let mut routing = Routing::new();
-//!     for channel in 0..u16::from(config.channels).min(2) {
+//!     for channel in 0..u16::from(config.channels.channels()).min(2) {
 //!         routing = routing.connect(speaker, 0, channel);
 //!     }
 //!     // Declared after `graph`, so it is dropped before it.
@@ -89,8 +89,9 @@
 mod device;
 mod error;
 mod format;
+mod speakers;
 
-pub use device::{Device, stream_config};
+pub use device::Device;
 
 /// Runs the examples of the README as documentation tests.
 #[cfg(doctest)]

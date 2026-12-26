@@ -112,7 +112,7 @@ pub(crate) fn add_mono(graph: &mut Graph<f32>, source: NodeKey, output: NodeKey,
 /// A configuration for `channels` channels of 32-bit floats.
 pub(crate) fn config(channels: u16) -> StreamConfig {
     StreamConfig {
-        channels: ChannelCount::from_count(channels),
+        channels: ChannelMap::default_for(ChannelCount::from_count(channels)),
         sample_rate: SampleRate::HZ_48000,
         format: SampleFormat::F32,
         buffer_size: None,

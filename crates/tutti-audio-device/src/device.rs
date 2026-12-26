@@ -3,7 +3,7 @@
 use crate::{DeviceError, InputCallback, OutputCallback, Reporter};
 use core::fmt::Display;
 use std::time::Duration;
-use tutti_buffers::{ChannelCount, SampleFormat};
+use tutti_buffers::{ChannelMap, SampleFormat};
 use tutti_graph::{Float, SampleRate, Samples};
 
 /// The settings a stream is opened with.
@@ -15,11 +15,11 @@ use tutti_graph::{Float, SampleRate, Samples};
 ///
 /// ```
 /// use tutti_audio_device::StreamConfig;
-/// use tutti_audio_device::tutti_buffers::{ChannelCount, SampleFormat};
+/// use tutti_audio_device::tutti_buffers::{ChannelMap, SampleFormat};
 /// use tutti_audio_device::tutti_graph::{SampleRate, Samples};
 ///
 /// let config = StreamConfig {
-///     channels: ChannelCount::STEREO,
+///     channels: ChannelMap::STEREO,
 ///     sample_rate: SampleRate::HZ_48000,
 ///     format: SampleFormat::F32,
 ///     buffer_size: Some(Samples::new(512)),
@@ -27,8 +27,12 @@ use tutti_graph::{Float, SampleRate, Samples};
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamConfig {
-    /// The channels of the device, such as two for headphones.
-    pub channels: ChannelCount,
+    /// The channels of the device in its order, and the speaker of each.
+    ///
+    /// The order differs between systems: on a 5.1 device, the third channel is the centre on
+    /// Windows and the left rear on ALSA. A backend that does not know the speakers says
+    /// [`ChannelMap::Discrete`], as for the numbered outputs of an audio interface.
+    pub channels: ChannelMap,
     /// How many frames the device plays or records per second.
     pub sample_rate: SampleRate,
     /// How the device stores a value.
@@ -59,7 +63,7 @@ pub struct StreamConfig {
 /// use std::thread::{self, JoinHandle};
 /// use std::time::{Duration, Instant};
 /// use std::fmt;
-/// use tutti_audio_device::tutti_buffers::{ChannelCount, SampleFormat};
+/// use tutti_audio_device::tutti_buffers::{ChannelMap, SampleFormat};
 /// use tutti_audio_device::tutti_graph::{Float, Graph, SampleRate};
 /// use tutti_audio_device::{
 ///     DeviceError, Output, OutputCallback, OutputDevice, OutputTime, Reporter, Routing, Stream,
@@ -77,7 +81,7 @@ pub struct StreamConfig {
 /// impl OutputDevice for Nowhere {
 ///     fn output_config(&self, _: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
 ///         Ok(StreamConfig {
-///             channels: ChannelCount::STEREO,
+///             channels: ChannelMap::STEREO,
 ///             sample_rate: SampleRate::HZ_48000,
 ///             format: SampleFormat::F32,
 ///             buffer_size: None,
@@ -95,7 +99,7 @@ pub struct StreamConfig {
 ///         let ends = Arc::new(AtomicBool::new(false));
 ///         let (is_playing, is_over) = (Arc::clone(&plays), Arc::clone(&ends));
 ///         let thread = thread::spawn(move || {
-///             let mut buffer = vec![0.0_f32; 480 * config.channels.count()];
+///             let mut buffer = vec![0.0_f32; 480 * config.channels.channels().count()];
 ///             while !is_over.load(Relaxed) {
 ///                 if is_playing.load(Relaxed) {
 ///                     let now = start.elapsed();

@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The one graph channel goes to the first two device channels.
     let mut routing = Routing::new();
-    for channel in 0..u16::from(config.channels).min(2) {
+    for channel in 0..u16::from(config.channels.channels()).min(2) {
         routing = routing.connect(SPEAKER, 0, channel);
     }
     let output = Output::open(&device, config, routing, renderer)?;

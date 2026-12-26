@@ -9,7 +9,7 @@ use std::time::Duration;
 use take::{Recorder, Side};
 use tutti_cpal::cpal::{Error, ErrorKind};
 use tutti_cpal::tutti_audio_device::StreamConfig;
-use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelCount, SampleFormat};
+use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelMap, SampleFormat};
 use tutti_cpal::tutti_audio_device::tutti_graph::SampleRate;
 use tutti_cpal::tutti_audio_device::web_time::Instant;
 
@@ -93,7 +93,7 @@ impl Room {
 
     fn record(&self, monitor: bool) -> Recorder<Cursor<Vec<u8>>> {
         let config = StreamConfig {
-            channels: ChannelCount::MONO,
+            channels: ChannelMap::MONO,
             sample_rate: SampleRate::new(RATE as f64).unwrap(),
             format: SampleFormat::F32,
             buffer_size: None,

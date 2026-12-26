@@ -2,15 +2,15 @@
 
 use crate::error::device_error;
 use crate::format::{self, DeviceSample, WithSample, with_format};
+use crate::speakers::channel_map;
 use core::fmt;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+use cpal::{HostId, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
 use std::time::Duration;
 use tutti_audio_device::{
     DeviceError, DeviceErrorKind, InputCallback, InputDevice, InputTime, OutputCallback,
     OutputDevice, OutputTime, Reporter, StreamConfig,
 };
-use tutti_buffers::ChannelCount;
 use tutti_graph::{Float, SampleRate, Samples};
 
 /// A sound card, or another device that the system plays on or records from.
@@ -76,6 +76,48 @@ impl Device {
     pub const fn as_cpal(&self) -> &cpal::Device {
         &self.0
     }
+
+    /// Returns the settings that stand for one of the device's configurations of cpal, with a
+    /// buffer size of the device's choice.
+    ///
+    /// Use it where [`OutputDevice::output_config`] does not choose what you need, such as all
+    /// channels of an audio interface.
+    ///
+    /// cpal does not say which speaker a channel is for. So they are the usual ones of the audio
+    /// system, or [`ChannelMap::Discrete`](tutti_buffers::ChannelMap::Discrete) where there are
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the sample format is one that cannot be converted, such as DSD.
+    ///
+    /// # Examples
+    ///
+    /// The settings with the most channels:
+    ///
+    /// ```no_run
+    /// use tutti_cpal::Device;
+    /// use tutti_cpal::cpal::traits::DeviceTrait;
+    /// use tutti_cpal::tutti_audio_device::StreamConfig;
+    ///
+    /// fn widest(device: &Device) -> Result<Option<StreamConfig>, Box<dyn std::error::Error>> {
+    ///     let configs = device.as_cpal().supported_output_configs()?;
+    ///     let configs = configs.map(|range| range.with_max_sample_rate());
+    ///     let configs = configs.filter_map(|config| device.stream_config(&config).ok());
+    ///     Ok(configs.max_by_key(|config| config.channels.channels()))
+    /// }
+    /// ```
+    pub fn stream_config(
+        &self,
+        supported: &SupportedStreamConfig,
+    ) -> Result<StreamConfig, DeviceError> {
+        stream_config(self.host(), supported)
+    }
+
+    /// Returns the audio system of the device, or `None` if the device is gone.
+    fn host(&self) -> Option<HostId> {
+        self.0.id().ok().map(|id| id.host())
+    }
 }
 
 impl From<cpal::Device> for Device {
@@ -97,7 +139,7 @@ impl fmt::Display for Device {
 impl OutputDevice for Device {
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         let default = self.0.default_output_config().map_err(device_error)?;
-        choose(default, sample_rate, || {
+        choose(self.host(), default, sample_rate, || {
             let configs = self.0.supported_output_configs().map_err(device_error)?;
             Ok(configs.collect())
         })
@@ -123,7 +165,7 @@ impl OutputDevice for Device {
 impl InputDevice for Device {
     fn input_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
         let default = self.0.default_input_config().map_err(device_error)?;
-        choose(default, sample_rate, || {
+        choose(self.host(), default, sample_rate, || {
             let configs = self.0.supported_input_configs().map_err(device_error)?;
             Ok(configs.collect())
         })
@@ -148,6 +190,7 @@ impl InputDevice for Device {
 
 /// Returns the configuration closest to `default`, at `sample_rate` if there is one.
 fn choose(
+    host: Option<HostId>,
     default: SupportedStreamConfig,
     sample_rate: Option<SampleRate>,
     configs: impl FnOnce() -> Result<Vec<SupportedStreamConfigRange>, DeviceError>,
@@ -155,7 +198,7 @@ fn choose(
     let is_wanted = |hertz: u32| sample_rate.is_none_or(|rate| f64::from(hertz) == rate.get());
     let is_supported = |format| format::from_cpal(format).is_some();
     if is_wanted(default.sample_rate()) && is_supported(default.sample_format()) {
-        return stream_config(&default);
+        return stream_config(host, &default);
     }
     let is_default = |range: &SupportedStreamConfigRange| {
         let channels = range.channels() == default.channels();
@@ -179,10 +222,10 @@ fn choose(
         best_first.find_map(|range| range.try_with_sample_rate(hertz))
     });
     if let Some(chosen) = at_rate {
-        return stream_config(&chosen);
+        return stream_config(host, &chosen);
     }
     if is_supported(default.sample_format()) {
-        return stream_config(&default);
+        return stream_config(host, &default);
     }
     let best = configs.last().ok_or_else(|| {
         let format = default.sample_format();
@@ -190,39 +233,20 @@ fn choose(
             .with_message(format!("the sample format {format} is not supported"))
     })?;
     let standard = best.try_with_standard_sample_rate();
-    stream_config(&standard.unwrap_or_else(|| best.with_max_sample_rate()))
+    stream_config(
+        host,
+        &standard.unwrap_or_else(|| best.with_max_sample_rate()),
+    )
 }
 
-/// Returns the settings that stand for one of cpal's configurations, with a buffer size of the
-/// device's choice.
-///
-/// Use it where [`OutputDevice::output_config`] does not choose what you need, such as all channels
-/// of an audio interface.
-///
-/// # Errors
-///
-/// Returns an error if its sample format is one that cannot be converted, such as DSD.
-///
-/// # Examples
-///
-/// The settings with the most channels:
-///
-/// ```no_run
-/// use tutti_cpal::cpal::traits::DeviceTrait;
-/// use tutti_cpal::tutti_audio_device::StreamConfig;
-/// use tutti_cpal::{Device, stream_config};
-///
-/// fn widest(device: &Device) -> Result<Option<StreamConfig>, Box<dyn std::error::Error>> {
-///     let configs = device.as_cpal().supported_output_configs()?;
-///     let configs = configs.map(|range| range.with_max_sample_rate());
-///     let configs = configs.filter_map(|config| stream_config(&config).ok());
-///     Ok(configs.max_by_key(|config| config.channels))
-/// }
-/// ```
-pub fn stream_config(supported: &SupportedStreamConfig) -> Result<StreamConfig, DeviceError> {
+/// Returns the settings that stand for `supported` on a device of `host`.
+fn stream_config(
+    host: Option<HostId>,
+    supported: &SupportedStreamConfig,
+) -> Result<StreamConfig, DeviceError> {
     let unsupported = || DeviceError::new(DeviceErrorKind::UnsupportedConfig);
     Ok(StreamConfig {
-        channels: ChannelCount::from_count(supported.channels()),
+        channels: channel_map(host, supported.channels()),
         sample_rate: SampleRate::new(f64::from(supported.sample_rate())).ok_or_else(unsupported)?,
         format: format::from_cpal(supported.sample_format()).ok_or_else(unsupported)?,
         buffer_size: None,
@@ -235,7 +259,7 @@ fn to_cpal(
     configs: impl FnOnce() -> Result<Vec<SupportedStreamConfigRange>, cpal::Error>,
 ) -> Result<cpal::StreamConfig, DeviceError> {
     let unsupported = || DeviceError::new(DeviceErrorKind::UnsupportedConfig);
-    let channels = u16::from(config.channels);
+    let channels = u16::from(config.channels.channels());
     let hertz = config.sample_rate.get();
     // A rate that is not a whole number, or is too large, is not equal to what it becomes.
     let sample_rate = hertz as u32;

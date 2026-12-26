@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } = patch(rate)?;
 
     let mut routing = Routing::new();
-    for channel in 0..u16::from(playback.channels).min(2) {
+    for channel in 0..u16::from(playback.channels.channels()).min(2) {
         routing = routing.connect(SPEAKER, 0, channel);
     }
     let output = Output::open(&speakers, playback, routing, renderer)?;

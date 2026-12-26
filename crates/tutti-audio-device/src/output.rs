@@ -200,7 +200,7 @@ impl<F: Float> Output<F> {
         if !is_same && resampler.is_none() {
             return Err(OpenError::new(other_rate, renderer));
         }
-        let connections = match routing.resolve(config.channels) {
+        let connections = match routing.resolve(config.channels.channels()) {
             Ok(connections) => connections,
             Err(kind) => return Err(OpenError::new(kind, renderer)),
         };
@@ -237,7 +237,7 @@ impl<F: Float> Output<F> {
         let render = Render {
             renderer,
             connections,
-            width: config.channels.count(),
+            width: config.channels.channels().count(),
             rate: config.sample_rate.get(),
             resampler,
             tally,

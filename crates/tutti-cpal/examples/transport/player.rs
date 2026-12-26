@@ -46,7 +46,7 @@ impl Player {
         graph.commit()?;
 
         let mut routing = Routing::new();
-        for channel in 0..u16::from(config.channels).min(2) {
+        for channel in 0..u16::from(config.channels.channels()).min(2) {
             routing = routing.connect(speaker, 0, channel);
         }
         let output = Output::open(device, config, routing, parts.renderer)?;

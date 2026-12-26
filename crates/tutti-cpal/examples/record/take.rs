@@ -159,7 +159,7 @@ impl<W: Write + Seek> Recorder<W> {
         graph.commit()?;
 
         let mut routing = Routing::new();
-        for channel in 0..u16::from(output.config.channels).min(2) {
+        for channel in 0..u16::from(output.config.channels.channels()).min(2) {
             routing = routing.connect(speaker, 0, channel);
         }
         let playing = Output::open(output.device, output.config, routing, parts.renderer)?;
