@@ -88,6 +88,7 @@ compile_error!(
      thread calls Renderer::render itself."
 );
 
+#[cfg(not(target_arch = "wasm32"))]
 mod callback_state;
 mod connection;
 mod device;
@@ -107,6 +108,11 @@ mod stall;
 mod status;
 #[cfg(feature = "test-device")]
 mod test_device;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_callback_state;
+
+#[cfg(target_arch = "wasm32")]
+use web_callback_state as callback_state;
 
 pub use connection::{ConnectionConfig, ConnectionError, ConnectionEvent, OpenDevice};
 pub use device::{InputDevice, OutputDevice, Stream, StreamConfig};

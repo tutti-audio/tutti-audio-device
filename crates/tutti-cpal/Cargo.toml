@@ -56,6 +56,18 @@ tutti-rt-notify = { workspace = true }
 cpal = { version = "0.18.2", default-features = false, features = ["custom"] }
 assert_no_alloc = { workspace = true }
 
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# The tests in a browser.
+js-sys = "0.3.108"
+wasm-bindgen-futures = "0.4.81"
+wasm-bindgen-test = "0.3.81"
+
+[[test]]
+# In a browser: `cargo test -p tutti-cpal --test web --features wasm-bindgen --target wasm32-unknown-unknown`,
+# with the runner of wasm-bindgen.
+name = "web"
+path = "tests/web.rs"
+
 [[test]]
 name = "cpal"
 path = "tests/cpal/main.rs"

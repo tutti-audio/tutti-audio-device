@@ -501,6 +501,24 @@ impl<F: Float> Output<F> {
         self.fade_control.resume_sound(|| self.stream.play())
     }
 
+    /// Returns `true` while the system holds the sound back until the user does something.
+    ///
+    /// A web page has no sound before the user has clicked on it or pressed a key. Call
+    /// [`play`](Self::play) again then, from the function that handles the click. The sound starts
+    /// where the stream started, and nothing is missed. On the other systems it is always `false`.
+    ///
+    /// The device asks for no more sound meanwhile, which is not a
+    /// [stall](crate::StallTimer).
+    #[must_use]
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.stream.is_waiting_for_user()
+    }
+
+    /// Asks for the sound that the system holds back, and leaves a fade as it is.
+    pub(crate) fn ask_again(&self) -> Result<(), DeviceError> {
+        self.stream.play()
+    }
+
     /// Pauses playing; [`play`](Self::play) resumes it.
     ///
     /// The sound ends at once, with a click if it is loud. To avoid that, [fade
@@ -828,8 +846,8 @@ impl<F: Float> OutputCallback<F> {
     ) {
         let _scope = RealtimeScope::enter();
         data.fill(to_device(T::SILENCE));
-        if let Some(render_state) = self.state_receiver.receive_state() {
+        self.state_receiver.with_state(|render_state| {
             render_state.render(data, time, to_device, &self.reporter);
-        }
+        });
     }
 }

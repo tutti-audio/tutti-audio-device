@@ -8,12 +8,13 @@
 //!
 //! A backend may drop the callback after the call that drops its stream returns, so the control
 //! side waits for the state when it lets go of its end, which it does after the stream.
+//!
+//! In a web page `web_callback_state` takes the place of this module.
 
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// How long to wait for a backend to drop the callback of a stream that has been dropped. The
 /// docs of `Output` and `Output::stop` state it.
-#[cfg(not(target_arch = "wasm32"))]
 const DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The control side's end.
@@ -22,7 +23,6 @@ pub(crate) struct CallbackStateSender<S> {
     return_receiver: Receiver<S>,
     /// Whether the state is with the callback.
     is_sent: bool,
-    #[cfg(not(target_arch = "wasm32"))]
     timeout: std::time::Duration,
 }
 
@@ -40,7 +40,6 @@ pub(crate) fn callback_state_channel<S>() -> (CallbackStateSender<S>, CallbackSt
         to_callback,
         return_receiver,
         is_sent: false,
-        #[cfg(not(target_arch = "wasm32"))]
         timeout: DROP_TIMEOUT,
     };
     let state_receiver = CallbackStateReceiver {
@@ -65,12 +64,7 @@ impl<S> CallbackStateSender<S> {
         if !std::mem::take(&mut self.is_sent) {
             return None;
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let state = self.return_receiver.recv_timeout(self.timeout);
-        // The web has one thread, which cannot wait, and no clock to wait by.
-        #[cfg(target_arch = "wasm32")]
-        let state = self.return_receiver.try_recv();
-        state.ok()
+        self.return_receiver.recv_timeout(self.timeout).ok()
     }
 }
 
@@ -82,12 +76,14 @@ impl<S> Drop for CallbackStateSender<S> {
 }
 
 impl<S> CallbackStateReceiver<S> {
-    /// The state, `None` until it has been sent.
-    pub(crate) fn receive_state(&mut self) -> Option<&mut S> {
+    /// Calls `use_state` with the state, once it has been sent.
+    pub(crate) fn with_state(&mut self, use_state: impl FnOnce(&mut S)) {
         if self.state.is_none() {
             self.state = self.from_control.try_recv().ok();
         }
-        self.state.as_mut()
+        if let Some(state) = &mut self.state {
+            use_state(state);
+        }
     }
 }
 
@@ -105,7 +101,7 @@ impl<S> Drop for CallbackStateReceiver<S> {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -113,7 +109,9 @@ mod tests {
     fn a_callback_that_is_kept_past_the_wait_gives_no_state() {
         let (mut state_sender, mut state_receiver) = callback_state_channel();
         state_sender.send(7).unwrap();
-        assert_eq!(state_receiver.receive_state(), Some(&mut 7));
+        let mut seen = None;
+        state_receiver.with_state(|state| seen = Some(*state));
+        assert_eq!(seen, Some(7));
         state_sender.timeout = std::time::Duration::ZERO;
         assert_eq!(state_sender.take_back(), None);
         // It does not wait for it a second time.

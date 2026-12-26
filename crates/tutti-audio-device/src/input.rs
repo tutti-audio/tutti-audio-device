@@ -272,6 +272,14 @@ impl<F: Float> Input<F> {
         self.stream.play()
     }
 
+    /// Returns `true` while the system holds the stream back until the user does something.
+    ///
+    /// It is as for [`Output::is_waiting_for_user`](crate::Output::is_waiting_for_user).
+    #[must_use]
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.stream.is_waiting_for_user()
+    }
+
     /// Pauses recording; [`play`](Self::play) resumes it.
     ///
     /// # Errors
@@ -559,8 +567,8 @@ impl<F: Float> InputCallback<F> {
         from_device: impl Fn(D) -> T,
     ) {
         let _scope = RealtimeScope::enter();
-        if let Some(capture_state) = self.state_receiver.receive_state() {
+        self.state_receiver.with_state(|capture_state| {
             capture_state.capture(data, time, from_device, &self.reporter);
-        }
+        });
     }
 }

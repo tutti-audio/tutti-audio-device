@@ -54,13 +54,22 @@ jobs:
       - run: rustup show
       - run: cargo clippy -p tutti-cpal --features jack,pipewire,pulseaudio,realtime-dbus --locked
 
-  # The WebAudio host. The tests and their fake device are for native targets.
+  # The WebAudio host, also in a browser: Chrome is on the runner. The other tests and their fake
+  # device are for native targets.
   wasm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
       - run: cargo clippy -p tutti-cpal --features wasm-bindgen --target wasm32-unknown-unknown --locked
+      - run: echo "version=$(cargo pkgid wasm-bindgen | sed 's/.*@//')" >> "$GITHUB_OUTPUT"
+        id: wasm-bindgen
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - run: cargo test -p tutti-cpal --test web --features wasm-bindgen --target wasm32-unknown-unknown --locked
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
   # `cfg(docsrs)` is how docs.rs builds the docs: it needs nightly (`feature(doc_cfg)`).
   docsrs:

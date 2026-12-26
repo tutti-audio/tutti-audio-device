@@ -101,6 +101,14 @@
 //! # Platform support
 //!
 //! Linux, macOS, Windows and web browsers (`wasm32-unknown-unknown`, through WebAudio).
+//!
+//! In a web page:
+//!
+//! * There is no sound before the user has clicked on the page or pressed a key. See
+//!   [`Output::is_waiting_for_user`](tutti_audio_device::Output::is_waiting_for_user).
+//! * There is only the default output, and no input.
+//! * The buffer has at least 2048 frames, because browsers lose sound with shorter ones.
+//!
 //! Building on Linux needs the ALSA headers (`libasound2-dev` and `pkg-config` on Debian and
 //! Ubuntu). It needs `std` and a target with native 64-bit atomics.
 //!

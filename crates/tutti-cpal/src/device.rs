@@ -367,7 +367,9 @@ fn to_cpal_config(
     let buffer_size = match config.buffer_size {
         None => cpal::BufferSize::Default,
         Some(frames) => {
-            let frames = u32::try_from(frames.get()).unwrap_or(u32::MAX).max(1);
+            let frames = u32::try_from(frames.get())
+                .unwrap_or(u32::MAX)
+                .max(MIN_BUFFER_SIZE);
             // One that lists nothing gets the size as it is, and may still take it.
             let configs = configs().unwrap_or_default();
             let range = configs.iter().find(|range| {
@@ -387,6 +389,17 @@ fn to_cpal_config(
         buffer_size,
     })
 }
+
+/// The fewest frames that a device is asked to take at once.
+///
+/// cpal has two buffers on their way to the browser, and fills one again when the browser says that
+/// it was played. That takes too long for short ones: Chrome played half of the sound with 512
+/// frames and all of it from 1024 on. This is cpal's own default for the web.
+const MIN_BUFFER_SIZE: u32 = if cfg!(target_arch = "wasm32") {
+    2048
+} else {
+    1
+};
 
 /// Opens the stream that `build` makes for the format of `config`.
 fn open_stream<B>(
@@ -415,6 +428,12 @@ impl tutti_audio_device::Stream for CpalStream {
 
     fn now(&self) -> Duration {
         to_duration(self.0.now())
+    }
+
+    // A browser's sound clock stands at zero until the page may play.
+    #[cfg(target_arch = "wasm32")]
+    fn is_waiting_for_user(&self) -> bool {
+        self.now().is_zero()
     }
 
     fn buffer_size(&self) -> Option<Samples> {

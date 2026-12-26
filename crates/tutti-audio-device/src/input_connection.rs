@@ -222,6 +222,14 @@ impl<F: Float> DeviceStream for Input<F> {
         self.status().callbacks
     }
 
+    fn is_waiting_for_user(&self) -> bool {
+        Self::is_waiting_for_user(self)
+    }
+
+    fn ask_again(&self) -> Result<(), DeviceError> {
+        Self::play(self)
+    }
+
     // A recording that ends is not heard, so there is nothing to fade.
     fn fade_out(&self) {}
 

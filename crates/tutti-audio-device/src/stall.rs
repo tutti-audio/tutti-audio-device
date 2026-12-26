@@ -10,8 +10,9 @@ use web_time::Instant;
 /// the device is gone, or report nothing and stop calling. To catch those, call
 /// [`poll`](Self::poll) on a timer beside [`next_event`](crate::Output::next_event).
 ///
-/// A paused stream does not call back either, so do not poll while paused. Start a new timer for a
-/// new stream. The timer reads no clock of its own: each call is given the time.
+/// A paused stream does not call back either, nor one that
+/// [waits for the user](crate::Output::is_waiting_for_user), so do not poll then. Start a new timer
+/// for a new stream. The timer reads no clock of its own: each call is given the time.
 ///
 /// # Examples
 ///
@@ -67,6 +68,11 @@ impl StallTimer {
             timeout,
             last_change: None,
         }
+    }
+
+    /// Starts the wait again, as if no call had been made.
+    pub(crate) const fn restart(&mut self) {
+        self.last_change = None;
     }
 
     /// Returns `true` if `callbacks` has not changed for the timer's timeout, as of `now`.

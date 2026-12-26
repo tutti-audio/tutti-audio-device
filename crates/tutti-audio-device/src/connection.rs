@@ -326,6 +326,9 @@ pub(crate) trait DeviceStream: Send + Sized {
     fn is_closed(&self) -> bool;
     fn next_event(&self) -> Option<Event>;
     fn callback_count(&self) -> u64;
+    fn is_waiting_for_user(&self) -> bool;
+    /// Asks for the stream that waits for the user.
+    fn ask_again(&self) -> Result<(), DeviceError>;
     fn fade_out(&self);
     fn is_silent(&self) -> bool;
     fn set_latency_offset(&mut self, offset: Seconds);
@@ -462,6 +465,14 @@ impl<S: DeviceStream> DeviceConnection<S> {
             }
             ConnectionState::Closed(_) | ConnectionState::Ended(_) => None,
         }
+    }
+
+    pub(crate) fn is_waiting_for_user(&self) -> bool {
+        matches!(self.state, ConnectionState::Running { .. })
+            && lock_stream(&self.shared_stream)
+                .stream
+                .as_ref()
+                .is_some_and(S::is_waiting_for_user)
     }
 
     pub(crate) fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
@@ -625,15 +636,21 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let shared_stream = lock_stream(&self.shared_stream);
         let stream = shared_stream.stream.as_ref()?;
         let mut loss = None;
+        let is_waiting_for_user = stream.is_waiting_for_user();
         if let ConnectionState::Running {
             stall_timer,
             fade_deadline,
             ..
         } = &mut self.state
-            && stall_timer.poll(stream.callback_count(), now)
-            && fade_deadline.is_none()
         {
-            loss = Some(ConnectionError::Stalled);
+            if is_waiting_for_user {
+                stall_timer.restart();
+                if let Err(error) = stream.ask_again() {
+                    loss = Some(error.into());
+                }
+            } else if stall_timer.poll(stream.callback_count(), now) && fade_deadline.is_none() {
+                loss = Some(ConnectionError::Stalled);
+            }
         }
         // What it reported before it closed is still there to read.
         if stream.is_closed() {

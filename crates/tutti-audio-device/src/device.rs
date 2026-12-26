@@ -258,6 +258,14 @@ pub trait Stream: Send {
     /// Returns the time of the stream's clock, which the times given to the callback are of.
     fn now(&self) -> Duration;
 
+    /// Returns whether the system holds the stream back until the user does something, as browsers
+    /// do until a click.
+    ///
+    /// [`play`](Self::play) is then called again, until the stream runs.
+    fn is_waiting_for_user(&self) -> bool {
+        false
+    }
+
     /// Returns how many frames the device asks for at once, if it is known before it has.
     fn buffer_size(&self) -> Option<Samples> {
         None

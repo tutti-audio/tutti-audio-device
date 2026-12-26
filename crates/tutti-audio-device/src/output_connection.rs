@@ -90,6 +90,8 @@ impl GraphOutput {
 ///   new in the list does not wait for that.
 /// * A device that opens and never asks for sound is given up after two seconds, and then tried
 ///   after the others.
+/// * A web page has no sound before the user has clicked on it or pressed a key. The connection
+///   [waits](Self::is_waiting_for_user) for that and does not give the device up.
 /// * A device that plays goes on if it is no longer in the list, until the system says that it is
 ///   gone, and no other one replaces it meanwhile. Some systems do not list a device that is in
 ///   use.
@@ -174,6 +176,16 @@ impl<F: Float> OutputConnection<F> {
     #[must_use]
     pub const fn device(&self) -> Option<&OpenDevice> {
         self.connection.device()
+    }
+
+    /// Returns `true` while the browser holds the sound back until the user clicks on the page or
+    /// presses a key, so that the app can ask for it.
+    ///
+    /// Each [`poll`](Self::poll) asks the browser again. Some browsers agree only while they handle
+    /// the click itself, so poll from there too. On the other systems it is always `false`.
+    #[must_use]
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.connection.is_waiting_for_user()
     }
 
     /// Returns a clock that says which frame is heard when. It goes on when the device changes.
@@ -311,6 +323,14 @@ impl<F: Float> DeviceStream for Output<F> {
 
     fn callback_count(&self) -> u64 {
         self.status().callbacks
+    }
+
+    fn is_waiting_for_user(&self) -> bool {
+        Self::is_waiting_for_user(self)
+    }
+
+    fn ask_again(&self) -> Result<(), DeviceError> {
+        Self::ask_again(self)
     }
 
     fn fade_out(&self) {

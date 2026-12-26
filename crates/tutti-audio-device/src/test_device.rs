@@ -71,6 +71,7 @@ struct DeviceState {
     is_unplugged: bool,
     open_error: Option<DeviceErrorKind>,
     play_error: Option<DeviceErrorKind>,
+    is_waiting_for_user: bool,
     is_keeping_callbacks: bool,
     open_count: usize,
     output_stream: Option<OpenStream>,
@@ -83,6 +84,8 @@ struct OpenStream {
     number: usize,
     config: StreamConfig,
     is_playing: bool,
+    /// Whether it was to play and may not yet.
+    is_held_back: bool,
     /// Whether it reported an error after which it does not go on.
     is_lost: bool,
 }
@@ -117,6 +120,7 @@ impl TestDevice {
                 is_unplugged: false,
                 open_error: None,
                 play_error: None,
+                is_waiting_for_user: false,
                 is_keeping_callbacks: false,
                 open_count: 0,
                 output_stream: None,
@@ -251,6 +255,24 @@ impl TestDevice {
         self.lock_state().play_error = error.into();
     }
 
+    /// Holds its streams back from now on, as a browser does before the first click, or no longer
+    /// with `false`.
+    ///
+    /// They then start with the next call of `play`.
+    pub fn wait_for_user(&self, is_waiting: bool) {
+        let mut state = self.lock_state();
+        state.is_waiting_for_user = is_waiting;
+        for direction in [Direction::Output, Direction::Input] {
+            if let Some(stream) = state.find_stream(direction)
+                && is_waiting
+                && stream.is_playing
+            {
+                stream.is_playing = false;
+                stream.is_held_back = true;
+            }
+        }
+    }
+
     /// Reports an error to the streams that are open, as the system does.
     ///
     /// After a [loss](DeviceErrorKind::is_loss) they do not go on.
@@ -368,6 +390,7 @@ impl TestDevice {
             number,
             config,
             is_playing: false,
+            is_held_back: false,
             is_lost: false,
         });
         Ok(TestStream {
@@ -470,6 +493,7 @@ impl TestStream {
     fn set_playing(&self, is_playing: bool) -> Result<(), DeviceError> {
         let mut state = self.device.lock_state();
         let error = state.play_error.filter(|_| is_playing);
+        let is_waiting_for_user = state.is_waiting_for_user;
         let stream = state.find_stream(self.direction);
         // A newer stream took the place of this one, or it is lost.
         let stream = stream.filter(|stream| stream.number == self.number && !stream.is_lost);
@@ -479,7 +503,8 @@ impl TestStream {
         if let Some(kind) = error {
             return Err(DeviceError::new(kind));
         }
-        stream.is_playing = is_playing;
+        stream.is_playing = is_playing && !is_waiting_for_user;
+        stream.is_held_back = is_playing && is_waiting_for_user;
         Ok(())
     }
 }
@@ -495,6 +520,12 @@ impl Stream for TestStream {
 
     fn now(&self) -> Duration {
         self.device.lock_state().now
+    }
+
+    fn is_waiting_for_user(&self) -> bool {
+        let mut state = self.device.lock_state();
+        let stream = state.find_stream(self.direction);
+        stream.is_some_and(|stream| stream.number == self.number && stream.is_held_back)
     }
 
     fn buffer_size(&self) -> Option<Samples> {
