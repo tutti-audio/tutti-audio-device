@@ -1322,6 +1322,28 @@ fn a_clock_waits_until_the_next_device_is_played() {
 }
 
 #[test]
+fn a_clock_finds_nothing_across_a_gap_in_the_sound() {
+    let microphone = device("microphone").with_channels(ChannelMap::MONO);
+    let mut monitor = Monitor::new(&[&microphone]);
+    let clock = monitor.input.clock();
+    microphone.record(&click(520, 1_000));
+    let ago = ms(10);
+    monitor.play(500);
+    assert_found_at(&clock, ago, 520);
+    // The device brings nothing for a while, and then goes on.
+    monitor.play(5_000);
+    assert_found_at(&clock, ago, 520);
+    microphone.record(&click(520, 1_000));
+    let unplayed = clock.graph_frame_at(Instant::now() - ago);
+    assert_eq!(unplayed, None, "nobody knows how long the gap is");
+    monitor.play(1_000);
+    assert_eq!(monitor.loudest_frame(5_500), 5_500 + 520);
+    assert_found_at(&clock, ago, 5_500 + 520);
+    let before_gap = Instant::now() - ms(25);
+    assert_eq!(clock.graph_frame_at(before_gap), None);
+}
+
+#[test]
 fn a_clock_does_not_guess_where_a_recording_is_after_frames_were_dropped() {
     let microphone = device("microphone").with_channels(ChannelMap::MONO);
     let mut monitor = Monitor::new(&[&microphone]);

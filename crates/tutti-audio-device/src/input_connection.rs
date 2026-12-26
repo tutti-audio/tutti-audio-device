@@ -275,16 +275,13 @@ impl InputClock {
     /// [`ConnectionConfig::latency_offset`](crate::ConnectionConfig::latency_offset) can correct.
     /// For a moment that the inlet has not played yet it is a guess.
     ///
-    /// If the inlet ran out of sound between the moment and what it played last, the answer is
-    /// wrong by the length of that gap. The losses of the inlet count such gaps. A
-    /// [`FollowingInlet`](tutti_nodes_inlet::FollowingInlet) also skips old sound when it starts,
-    /// and the answer for skipped sound is a frame at which it was silent.
-    ///
     /// Returns `None`:
     ///
     /// - until the device has brought the moment, and if it does not say when it recorded,
     /// - until the inlet has played something from the device that is open,
     /// - for a moment before that device was opened, and if none is open,
+    /// - if the inlet ran out of sound between the moment and what it played last, or never played
+    ///   the moment,
     /// - for a moment before frames were dropped. See [`InputStatus::inlet_frame`].
     ///
     /// # Examples
