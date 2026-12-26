@@ -45,13 +45,13 @@ fn named(host: &str, count: u16) -> ChannelMap {
         ("ALSA", 4 | 6 | 8) => &ALSA[..usize::from(count)],
         // cpal asks PulseAudio for this order. Windows gets the channels as the device has them,
         // which is this order unless the user has set up other speakers.
-        ("WASAPI" | "PulseAudio" | "AAudio", 4) => &ALSA[..4],
-        ("WASAPI" | "PulseAudio" | "AAudio", 6 | 8) => &WAVE[..usize::from(count)],
+        ("WASAPI" | "PulseAudio", 4) => &ALSA[..4],
+        ("WASAPI" | "PulseAudio", 6 | 8) => &WAVE[..usize::from(count)],
         // The Web Audio standard names these and no others.
-        ("WebAudio" | "AudioWorklet" | "CoreAudio", 4 | 6) => {
+        ("WebAudio" | "AudioWorklet", 4 | 6) => {
             return ChannelMap::default_for(channels);
         }
-        // JACK, ASIO and PipeWire number their channels.
+        // cpal asks the others for a number of channels and no speakers.
         _ => return ChannelMap::Discrete(channels),
     };
     let speakers = SpeakerArrangement::new(speakers.iter().copied());
@@ -62,55 +62,94 @@ fn named(host: &str, count: u16) -> ChannelMap {
 mod tests {
     use super::*;
 
-    fn index_of(host: &str, count: u16, speaker: Speaker) -> Option<usize> {
-        match named(host, count) {
-            ChannelMap::Speakers(speakers) => speakers.index_of(speaker).map(|index| index.get()),
-            _ => None,
+    fn speakers<const N: usize>(list: [Speaker; N]) -> ChannelMap {
+        ChannelMap::Speakers(SpeakerArrangement::new(list).unwrap())
+    }
+
+    const QUAD: [Speaker; 4] = [FrontLeft, FrontRight, BackLeft, BackRight];
+
+    #[test]
+    fn alsa_has_the_back_before_the_centre() {
+        let six = [
+            FrontLeft,
+            FrontRight,
+            BackLeft,
+            BackRight,
+            FrontCenter,
+            LowFrequency,
+        ];
+        assert_eq!(named("ALSA", 4), speakers(QUAD));
+        assert_eq!(named("ALSA", 6), speakers(six));
+        let [a, b, c, d, e, f] = six;
+        let eight = [a, b, c, d, e, f, SideLeft, SideRight];
+        assert_eq!(named("ALSA", 8), speakers(eight));
+    }
+
+    #[test]
+    fn windows_and_pulseaudio_have_the_centre_before_the_back() {
+        let six = [
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+        ];
+        let [a, b, c, d, e, f] = six;
+        let eight = [a, b, c, d, e, f, SideLeft, SideRight];
+        for host in ["WASAPI", "PulseAudio"] {
+            assert_eq!(named(host, 4), speakers(QUAD));
+            assert_eq!(named(host, 6), speakers(six));
+            assert_eq!(named(host, 8), speakers(eight));
         }
     }
 
     #[test]
-    fn each_system_has_the_centre_in_its_own_place() {
-        assert_eq!(index_of("ALSA", 6, FrontCenter), Some(4));
-        assert_eq!(index_of("WASAPI", 6, FrontCenter), Some(2));
-        assert_eq!(index_of("PulseAudio", 8, FrontCenter), Some(2));
-        assert_eq!(index_of("CoreAudio", 6, FrontCenter), Some(2));
-        assert_eq!(index_of("JACK", 6, FrontCenter), None);
+    fn browsers_have_the_sides_after_the_centre() {
+        let six = [
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            SideLeft,
+            SideRight,
+        ];
+        for host in ["WebAudio", "AudioWorklet"] {
+            assert_eq!(
+                named(host, 4),
+                ChannelMap::default_for(ChannelCount::from(4))
+            );
+            assert_eq!(named(host, 6), speakers(six));
+            assert_eq!(named(host, 8), ChannelMap::Discrete(ChannelCount::from(8)));
+        }
     }
 
     #[test]
-    fn a_map_has_the_channels_of_the_device() {
+    fn other_channels_are_numbered() {
         for host in [
-            "ALSA",
-            "WASAPI",
-            "PulseAudio",
+            "CoreAudio",
             "AAudio",
-            "WebAudio",
             "JACK",
+            "ASIO",
+            "PipeWire",
+            "Custom",
+            "Null",
             "",
         ] {
-            for count in 1..=32 {
-                assert_eq!(named(host, count).channels().count(), usize::from(count));
+            assert_eq!(named(host, 1), ChannelMap::MONO);
+            assert_eq!(named(host, 2), ChannelMap::STEREO);
+            for count in 3..=32 {
+                let channels = ChannelCount::from_count(count);
+                assert_eq!(named(host, count), ChannelMap::Discrete(channels));
             }
         }
     }
 
-    /// A match on a name that is not one of cpal's would never be found.
+    /// A name that is not one of cpal's would never be found.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
-    fn the_names_are_those_of_cpal() {
-        let known = [
-            "ALSA",
-            "WASAPI",
-            "PulseAudio",
-            "AAudio",
-            "WebAudio",
-            "AudioWorklet",
-        ];
-        let numbered = ["JACK", "ASIO", "PipeWire", "Custom", "Null"];
-        for host in cpal::ALL_HOSTS {
-            let name = host.name();
-            let is_known = known.contains(&name) || name == "CoreAudio" || numbered.contains(&name);
-            assert!(is_known, "{name}");
-        }
+    fn the_host_of_this_system_is_found() {
+        let is_found = |&host: &HostId| channel_map(Some(host), 6) != channel_map(None, 6);
+        assert!(cpal::ALL_HOSTS.iter().any(is_found));
     }
 }

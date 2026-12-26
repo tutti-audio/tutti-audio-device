@@ -30,8 +30,12 @@ pub struct StreamConfig {
     /// The channels of the device in its order, and the speaker of each.
     ///
     /// The order differs between systems: on a 5.1 device, the third channel is the centre on
-    /// Windows and the left rear on ALSA. A backend that does not know the speakers says
-    /// [`ChannelMap::Discrete`], as for the numbered outputs of an audio interface.
+    /// Windows and the left rear on ALSA. [`Routing::by_speaker`](crate::Routing::by_speaker) finds
+    /// each speaker.
+    ///
+    /// It can be the usual order of the system, if the device does not state its own. Channels that
+    /// are only numbered are [`ChannelMap::Discrete`]. Changing the map changes no order: only the
+    /// number of channels is asked of the device.
     pub channels: ChannelMap,
     /// How many frames the device plays or records per second.
     pub sample_rate: SampleRate,

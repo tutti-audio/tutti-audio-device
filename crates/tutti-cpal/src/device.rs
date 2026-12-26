@@ -83,9 +83,8 @@ impl Device {
     /// Use it where [`OutputDevice::output_config`] does not choose what you need, such as all
     /// channels of an audio interface.
     ///
-    /// cpal does not say which speaker a channel is for. So they are the usual ones of the audio
-    /// system, or [`ChannelMap::Discrete`](tutti_buffers::ChannelMap::Discrete) where there are
-    /// none.
+    /// The speakers of the channels are the usual ones of the audio system: see
+    /// [the table](crate#which-speaker-is-which-channel).
     ///
     /// # Errors
     ///
