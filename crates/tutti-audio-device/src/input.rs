@@ -65,8 +65,8 @@ type ResamplerConstructor<F> = fn(SampleRate, SampleRate, usize) -> Option<Input
 ///
 /// The inlet buffers what has arrived and the graph has not yet read. A *frame* is one value for
 /// every channel at one instant. Frames with no room in that buffer are dropped and counted in
-/// [`InputStatus::dropped`]. Once the inlet's node is gone the writer refuses every frame, and
-/// all of them are counted there.
+/// [`InputStatus::dropped_frames`]. Once the inlet's node is gone the writer refuses every frame,
+/// and all of them are counted there.
 ///
 /// # Delay from microphone to speaker
 ///

@@ -229,7 +229,7 @@ impl OutputStatus {
 ///
 /// fn report(input: &Input<f32>) {
 ///     let status = input.status();
-///     println!("{} frames recorded, {} dropped", status.frames, status.dropped);
+///     println!("{} frames recorded, {} dropped", status.frames, status.dropped_frames);
 /// }
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -241,7 +241,7 @@ pub struct InputStatus {
     pub frames: u64,
     /// The number of frames dropped: those the inlet's buffer had no room for, the newest first to
     /// go, and every frame recorded once the inlet's node is gone.
-    pub dropped: u64,
+    pub dropped_frames: u64,
     /// The total time spent inside the callback.
     pub busy: Duration,
     /// The number of underruns and overruns the backend has reported: glitches where sound was not
@@ -301,7 +301,7 @@ impl InputStatus {
     /// Returns the frame recorded at time `at`, to the nearest frame.
     ///
     /// It is the reverse of [`captured_at`](Self::captured_at), and also returns `None` for a time
-    /// before frame 0 was recorded. [`accepted_frame`](Self::accepted_frame) has an example.
+    /// before frame 0 was recorded. [`inlet_frame`](Self::inlet_frame) has an example.
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
         self.captured_frame?.frame_at(at)
@@ -328,14 +328,14 @@ impl InputStatus {
     /// /// The inlet's number for what was recorded at `at`.
     /// fn inlet_frame(input: &Input<f32>, at: Instant) -> Option<u64> {
     ///     let status = input.status();
-    ///     status.accepted_frame(status.frame_at(at)?)
+    ///     status.inlet_frame(status.frame_at(at)?)
     /// }
     /// ```
     #[must_use]
-    pub fn accepted_frame(&self, frame: Frame) -> Option<u64> {
+    pub fn inlet_frame(&self, frame: Frame) -> Option<u64> {
         let frame = frame.get();
         (self.last_drop_end <= frame && frame < self.ended_frames)
-            .then(|| self.accepted_before + frame - self.dropped)
+            .then(|| self.accepted_before + frame - self.dropped_frames)
     }
 }
 
@@ -618,7 +618,7 @@ impl StatusReader {
 pub(crate) struct InputCounts {
     callbacks: u64,
     frames: u64,
-    dropped: u64,
+    dropped_frames: u64,
     busy_nanos: u64,
     latency_nanos: u64,
     timed_frame: u64,
@@ -665,13 +665,13 @@ impl InputStatusWriter {
         self.cell.write(*counts);
     }
 
-    /// The callback ends, having taken `took` and dropped `dropped` frames.
-    pub(crate) fn finish(&mut self, took: Duration, dropped: u64) {
+    /// The callback ends, having taken `took` and dropped `dropped_frames`.
+    pub(crate) fn finish(&mut self, took: Duration, dropped_frames: u64) {
         let counts = &mut self.counts;
         counts.busy_nanos = counts.busy_nanos.saturating_add(to_nanos(took));
-        counts.dropped = counts.dropped.saturating_add(dropped);
+        counts.dropped_frames = counts.dropped_frames.saturating_add(dropped_frames);
         counts.ended_frames = counts.frames;
-        if dropped > 0 {
+        if dropped_frames > 0 {
             counts.last_drop_end = counts.frames;
         }
         self.cell.write(*counts);
@@ -691,7 +691,7 @@ impl StatusReader<InputCounts> {
         InputStatus {
             callbacks: counts.callbacks,
             frames: counts.frames,
-            dropped: counts.dropped,
+            dropped_frames: counts.dropped_frames,
             busy: Duration::from_nanos(counts.busy_nanos),
             dropouts: 0,
             events_lost: 0,

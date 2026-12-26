@@ -231,7 +231,7 @@ impl<W: Write + Seek> Recorder<W> {
         let punch = Frame::new(self.punches.start);
         let heard = self.output.status().heard_at(punch)?;
         let input = self.input.status();
-        let captured = input.accepted_frame(input.frame_at(heard)?)?;
+        let captured = input.inlet_frame(input.frame_at(heard)?)?;
         // The inlet's newest pair, carried to that input frame.
         let position = self.inlet.positions().latest()?;
         let ahead = (captured as f64 - position.input.get()) / position.ratio.get();
@@ -250,7 +250,7 @@ impl<W: Write + Seek> Recorder<W> {
             None => match self.find_take_start() {
                 Some(first) => *self.take.insert(TakePlacement {
                     first,
-                    input_dropped: self.input.status().dropped,
+                    input_dropped: self.input.status().dropped_frames,
                     inlet_lost: self.inlet.losses().lost,
                 }),
                 // Until its frame has been captured, the take is ahead of what the tap holds.
@@ -290,7 +290,7 @@ impl<W: Write + Seek> Recorder<W> {
             frames: self.written,
             holes: self.holes,
             tap_lost: self.tap.losses().lost,
-            input_dropped: input.dropped - take.input_dropped,
+            input_dropped: input.dropped_frames - take.input_dropped,
             inlet_lost: self.inlet.losses().lost - take.inlet_lost,
             dropouts: output.dropouts + input.dropouts,
             delay: take.first - self.punches.start,

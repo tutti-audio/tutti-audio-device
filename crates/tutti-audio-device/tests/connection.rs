@@ -1134,7 +1134,7 @@ fn an_input_goes_to_the_next_device_and_the_inlet_counts_on() {
     assert_eq!(connection.device().unwrap().name, "b");
     assert!(b.record(&[0.5; 2_000]));
     let status = clock.status().unwrap();
-    assert_eq!(status.accepted_frame(Frame::new(0)), Some(100));
+    assert_eq!(status.inlet_frame(Frame::new(0)), Some(100));
     let writer = connection.stop().unwrap();
     assert_eq!(writer.accepted(), 100 + status.frames);
     assert!(clock.status().is_none());

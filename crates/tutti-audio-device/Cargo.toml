@@ -41,9 +41,9 @@ tutti-rt-notify = { workspace = true }
 tutti-rt-scope = { workspace = true }
 # The one reading of the callback's counts.
 tutti-rt-seqlock = { workspace = true }
-# The words of a `Status`, which cross the seqlock as they are.
+# The words of an `OutputStatus` or `InputStatus`, which cross the seqlock as they are.
 bytemuck = { version = "1.16", features = ["derive"] }
-# The `Instant` of a `Status`, which works on the web too.
+# The `Instant` of a status, which works on the web too.
 web-time = { workspace = true }
 # Behind the `serde` feature.
 serde = { version = "1.0.200", optional = true, features = ["derive"] }

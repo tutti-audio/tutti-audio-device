@@ -250,7 +250,7 @@ pub struct InputClock(Arc<dyn ReadInput>);
 impl InputClock {
     /// Returns the counts and timings of the device that is open, or `None` if none is.
     ///
-    /// Its frames begin again with each device. [`InputStatus::accepted_frame`] gives the number
+    /// Its frames begin again with each device. [`InputStatus::inlet_frame`] gives the number
     /// that the inlet has for one, which goes on.
     #[must_use]
     pub fn status(&self) -> Option<InputStatus> {

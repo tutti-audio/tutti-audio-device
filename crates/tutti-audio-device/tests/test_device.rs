@@ -207,7 +207,7 @@ fn frames_for_an_inlet_that_is_gone_are_counted_as_dropped() {
     // Both buffers fit the ring of 1000 frames, which no node reads.
     assert!(device.record(&[0.5; 480]));
     assert!(device.record(&[0.5; 1_000]));
-    assert_eq!(input.status().dropped, 1_480);
+    assert_eq!(input.status().dropped_frames, 1_480);
 }
 
 #[test]
