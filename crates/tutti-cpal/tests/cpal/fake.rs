@@ -36,6 +36,8 @@ struct State {
     playing: bool,
     refuse: Option<ErrorKind>,
     has_no_name: bool,
+    id: Option<String>,
+    only_records: bool,
     refuse_fixed: bool,
     /// The configurations it was asked to open with.
     asked: Vec<StreamConfig>,
@@ -90,6 +92,16 @@ impl Fake {
     /// Has no description from now on, as a device that is gone.
     pub(crate) fn forget_name(&self) {
         self.state().has_no_name = true;
+    }
+
+    /// Sets the id that the device states from now on; it states none until then.
+    pub(crate) fn set_id(&self, id: &str) {
+        self.state().id = Some(id.to_owned());
+    }
+
+    /// States no configurations to play with.
+    pub(crate) fn only_record(&self) {
+        self.state().only_records = true;
     }
 
     /// Refuses every buffer size but its own.
@@ -236,7 +248,9 @@ impl DeviceTrait for Fake {
     }
 
     fn id(&self) -> Result<DeviceId, Error> {
-        Err(Error::new(ErrorKind::UnsupportedOperation))
+        let id = self.state().id.clone();
+        let id = id.ok_or_else(|| Error::new(ErrorKind::DeviceNotAvailable))?;
+        Ok(DeviceId::new(cpal::HostId::Custom, id))
     }
 
     fn supported_input_configs(&self) -> Result<Self::SupportedInputConfigs, Error> {
@@ -244,6 +258,9 @@ impl DeviceTrait for Fake {
     }
 
     fn supported_output_configs(&self) -> Result<Self::SupportedOutputConfigs, Error> {
+        if self.state().only_records {
+            return Ok(Vec::new().into_iter());
+        }
         Ok(self.state().supported.clone().into_iter())
     }
 
