@@ -410,7 +410,7 @@ fn stop_gives_the_renderer_back() {
 /// What is heard comes after what is rendered by the latency of the device, from the first frame on.
 #[test]
 fn the_clock_says_which_frame_is_heard() {
-    // Real time passes between two readings of the clock, but not as much as this.
+    // The device stands still, but real time passes while the clock is read. It is less than this.
     let assert_heard = |clock: &OutputClock, frame: u64| {
         let heard = clock.heard().get();
         assert!(
@@ -447,6 +447,10 @@ fn the_clock_says_which_frame_is_heard() {
     assert_eq!(clock.heard(), start);
     b.render(14_400);
     assert_heard(&clock, start.get() + 4_800);
+
+    drop(app);
+    assert!(clock.status().is_none());
+    assert_eq!(clock.heard(), clock.rendered(), "it would go on from there");
 }
 
 /// The device goes on while the sound fades out.

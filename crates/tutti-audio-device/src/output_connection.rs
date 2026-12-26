@@ -415,10 +415,12 @@ impl OutputClock {
     /// Returns the frame that is heard now, for a cursor on the screen.
     ///
     /// It is never past [`rendered`](Self::rendered). It is that frame if no device is open, since
-    /// the sound goes on from there, and if the device does not say when frames are heard.
+    /// the sound goes on from there, and if the device does not say when frames are heard. Until
+    /// the first frame of a device is heard, it stays at that frame.
     ///
-    /// Two readings can be a few frames out of order, because the clock of a device is not
-    /// perfectly even.
+    /// It can go back. The clock of a device is not perfectly even, which makes a few frames. After
+    /// a pause in which the device asked for no sound, or a change of the latency offset, it can be
+    /// as much as the latency. For a cursor that never goes back, keep the highest reading.
     #[must_use]
     pub fn heard(&self) -> Frame {
         let status = match self.0.read_status() {
