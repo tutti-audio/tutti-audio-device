@@ -29,10 +29,10 @@ use tutti_cpal::tutti_audio_device::tutti_nodes_inlet::{FollowReadings, Followin
 use tutti_cpal::tutti_audio_device::web_time::Instant;
 use tutti_cpal::tutti_audio_device::{Event, Input, Output, Routing, StallTimer, StreamConfig};
 use tutti_nodes_gain::Gain;
-use tutti_nodes_metronome::{Metronome, Publisher};
+use tutti_nodes_metronome::{Metronome, TransportPublisher};
 use tutti_nodes_tap::{AudioTap, AudioTapReader, Pull};
 use tutti_tempo::TempoMap;
-use tutti_timeline::{At, Command, Machine, Transport};
+use tutti_timeline::{At, Command, Transport};
 use tutti_units::{Beat, Bpm, Db};
 use tutti_wav::Writer;
 
@@ -88,8 +88,7 @@ pub(crate) struct Recorder<W: Write + Seek> {
     input: Input<f32>,
     output: Output<f32>,
     graph: Graph<f32>,
-    machine: Machine,
-    transport: Publisher<Transport>,
+    transport: TransportPublisher,
     inlet: FollowReadings,
     tap: AudioTapReader<f32>,
     file: Writer<W, f32>,
@@ -123,7 +122,7 @@ impl<W: Write + Seek> Recorder<W> {
             rate,
             graph.config().max_block().samples(),
         );
-        let transport = Publisher::new(stopped.clone());
+        let mut transport = TransportPublisher::new(stopped);
 
         let (inlet, writer, readings) =
             FollowingInlet::new(ChannelMap::MONO, CAPACITY, rate, TARGET);
@@ -174,12 +173,8 @@ impl<W: Write + Seek> Recorder<W> {
         let from = playing
             .status()
             .earliest_frame(graph.output_latency().get());
-        let mut machine = Machine::new(stopped);
-        let play = Command::Play { at: At::NextBlock };
-        if let Some(snapshot) = machine.command(play, from)?.transport {
-            transport.publish(snapshot.clone());
-        }
-        let snapshot = machine.transport().at(from);
+        transport.command(Command::Play { at: At::NextBlock }, from)?;
+        let snapshot = transport.transport().at(from);
         let punch_in = snapshot
             .next_frame_at(PUNCH_IN, from)
             .ok_or("no punch in")?;
@@ -191,7 +186,6 @@ impl<W: Write + Seek> Recorder<W> {
             input: recording,
             output: playing,
             graph,
-            machine,
             transport,
             inlet: readings,
             tap: reader,
@@ -217,9 +211,7 @@ impl<W: Write + Seek> Recorder<W> {
         if self.stall.poll(status.callbacks, now) {
             return Err("the output stopped calling back".into());
         }
-        if let Some(snapshot) = self.machine.advance(status.rendered) {
-            self.transport.publish(snapshot.clone());
-        }
+        self.transport.advance(status.rendered);
         self.graph.reclaim();
 
         let mut block = [0.0_f32; 512];

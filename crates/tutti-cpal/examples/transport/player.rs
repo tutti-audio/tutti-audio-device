@@ -1,12 +1,12 @@
-//! A metronome under a transport: the two frames a [`Machine`] is given.
+//! A metronome under a transport: the two frames a [`TransportPublisher`] is given.
 
 use std::error::Error;
 use tutti_cpal::Device;
 use tutti_cpal::tutti_audio_device::tutti_graph::{ChannelMap, Graph, NodeKey, Port, Wire};
 use tutti_cpal::tutti_audio_device::{Output, Routing, Status, StreamConfig};
-use tutti_nodes_metronome::{Metronome, MetronomeControls, Publisher};
+use tutti_nodes_metronome::{Metronome, MetronomeControls, TransportPublisher};
 use tutti_tempo::TempoMap;
-use tutti_timeline::{Command, Machine, Transport};
+use tutti_timeline::{Command, Transport};
 use tutti_units::{Bpm, Db};
 
 /// A metronome playing on a device, and the transport it follows.
@@ -14,9 +14,7 @@ pub(crate) struct Player {
     // Before `graph`: it holds the renderer, which goes first.
     output: Output<f32>,
     graph: Graph<f32>,
-    machine: Machine,
-    /// The cell the metronome reads the transport from.
-    transport: Publisher<Transport>,
+    transport: TransportPublisher,
     metronome: MetronomeControls,
 }
 
@@ -34,7 +32,7 @@ impl Player {
             rate,
             graph.config().max_block().samples(),
         );
-        let transport = Publisher::new(start.clone());
+        let transport = TransportPublisher::new(start);
 
         let (metronome, controls) = Metronome::new(&transport);
         controls.level.store(Db::new(-20.0));
@@ -56,30 +54,25 @@ impl Player {
         Ok(Self {
             output,
             graph,
-            machine: Machine::new(start),
             transport,
             metronome: controls,
         })
     }
 
-    /// Queues `command` and publishes the transport that holds it.
+    /// Queues `command`, which the metronome then follows.
     pub(crate) fn send(&mut self, command: Command) -> Result<(), Box<dyn Error>> {
         // The first frame no node has rendered: past the callbacks that may run before the
-        // snapshot is published, and past the graph's own latency.
+        // command is published, and past the graph's own latency.
         let latency = self.graph.output_latency().get();
         let from = self.output.status().earliest_frame(latency);
-        if let Some(transport) = self.machine.command(command, from)?.transport {
-            self.transport.publish(transport.clone());
-        }
+        self.transport.command(command, from)?;
         Ok(())
     }
 
-    /// Lets the machine forget what every node has rendered. Call it regularly: a command
-    /// stays in the machine's queue until this passes its frame.
+    /// Ends the commands that every node has rendered. Call it regularly: a command stays in the
+    /// queue until this passes its frame.
     pub(crate) fn tick(&mut self) {
-        if let Some(transport) = self.machine.advance(self.output.status().rendered) {
-            self.transport.publish(transport.clone());
-        }
+        self.transport.advance(self.output.status().rendered);
         self.graph.reclaim();
     }
 
@@ -87,10 +80,8 @@ impl Player {
         self.output.status()
     }
 
-    /// Commands that named a time already past, and transport changes the metronome was told
-    /// of after it had rendered their frame.
-    pub(crate) fn late(&self) -> (u64, u64) {
-        let lost = self.metronome.readings.transport_losses.get().lost;
-        (self.machine.late_commands(), lost)
+    /// The transport changes the metronome was told of after it had rendered their frame.
+    pub(crate) fn late_changes(&self) -> u64 {
+        self.metronome.readings.transport_losses.get().lost
     }
 }

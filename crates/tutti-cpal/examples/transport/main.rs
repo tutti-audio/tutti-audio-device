@@ -62,10 +62,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             player.tick();
         }
     }
-    let (late_commands, lost_changes) = player.late();
     println!(
-        "{} frames, {late_commands} late commands, {lost_changes} changes told too late",
-        player.status().frames
+        "{} frames, {} changes told too late",
+        player.status().frames,
+        player.late_changes()
     );
     Ok(())
 }

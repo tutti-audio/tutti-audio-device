@@ -93,7 +93,7 @@ fn a_command_takes_effect_one_callback_after_the_newest_frame() {
     let again = rig.onset(sent - 50 * PERIOD);
     assert!(starts_on(again, sent + PERIOD), "{again} {sent}");
     // Each change here is due on the first frame of a callback, and was followed on it.
-    assert_eq!(rig.player.late(), (0, 0));
+    assert_eq!(rig.player.late_changes(), 0);
     assert_eq!(rig.player.status().next_frame.get(), rig.heard.len() as u64);
 }
 
@@ -109,7 +109,7 @@ fn an_app_that_ticks_can_send_more_commands_than_the_queue_holds() {
         rig.player.send(command).unwrap();
         rig.run(2);
     }
-    assert_eq!(rig.player.late(), (0, 0));
+    assert_eq!(rig.player.late_changes(), 0);
 }
 
 #[test]
@@ -121,5 +121,5 @@ fn a_command_timed_at_a_frame_reaches_the_clicks_on_it() {
     rig.run(20);
     let first = rig.onset(0);
     assert!(starts_on(first, frame), "{first}");
-    assert_eq!(rig.player.late(), (0, 0));
+    assert_eq!(rig.player.late_changes(), 0);
 }
