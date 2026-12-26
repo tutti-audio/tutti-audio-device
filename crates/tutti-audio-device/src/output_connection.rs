@@ -80,12 +80,14 @@ impl GraphOutput {
 /// * If a device does not open, for example because another program uses it, the next one plays. It
 ///   is not tried again while that one plays, since each try interrupts the sound, but when it was
 ///   gone and is back, or after [`reopen`](Self::reopen).
-/// * A device that is lost after it worked is opened again at once, for example after its settings
-///   changed. If that fails and another one plays, it gets one more try, for it may be back so soon
-///   that the list never was without it. If it opens but is lost again within eight seconds, it is
-///   tried later, and after the third time only when no other one plays.
-/// * If none opens, each is tried again after 1, 2, 4 and then every 8 seconds, and a new device at
-///   once.
+/// * A device that is lost after it asked for sound is opened again at once, for example after its
+///   settings changed. If that fails and another one plays, it is tried once more, for it may be
+///   back so soon that the list never was without it. One that is lost more than three times, and
+///   never ran for eight seconds, is left until no other one plays.
+/// * If none opens, each is tried again after 1, 2, 4 and then every 8 seconds. A device that is
+///   new in the list does not wait for that.
+/// * A device that opens and never asks for sound is given up after two seconds, and then tried
+///   after the others.
 /// * A device that plays goes on if it is no longer in the list, until the system says that it is
 ///   gone, and no other one replaces it meanwhile. Some systems do not list a device that is in
 ///   use.

@@ -26,7 +26,8 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// ran for the longest one works.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
-/// How often a device that works, but not for long, is lost before it no longer interrupts another.
+/// How often in a row a device that works is lost and still interrupts another one to be tried
+/// again.
 const MAX_LOSSES: u32 = 3;
 /// The most events that wait to be read before notices are left out.
 const MAX_EVENTS: usize = 64;
@@ -288,13 +289,18 @@ impl Identity {
 /// A device that did not open or was lost, until it is gone or has run for long.
 struct FailedDevice {
     device: Identity,
-    /// How many times in a row.
+    /// How many times in a row it was lost after it worked, which is after it asked for something.
+    losses: u32,
+    /// How many times in a row it failed since the first loss, or since it was found.
     failures: u32,
     /// It is not tried earlier, also if there is no other.
     retry_at: Instant,
     /// Whether it may be tried once while another device runs, which interrupts that one. It may if
     /// it worked: it can be back so soon that it was never missing in the list.
-    may_interrupt: bool,
+    can_interrupt: bool,
+    /// Whether it opened but never asked for anything. That takes long to notice, so it is tried
+    /// after the others.
+    is_unresponsive: bool,
     /// Why it did not open, if that is not reported yet.
     error: Option<ConnectionError>,
 }
@@ -399,8 +405,6 @@ pub(crate) struct Connection<S: DeviceStream> {
     /// The device that is or was open last.
     current: Option<Identity>,
     failed: Vec<FailedDevice>,
-    /// The device for which the last one was closed.
-    switch_to: Option<Identity>,
     /// What was reported last, if there has been no device since.
     lost: Option<ConnectionError>,
     is_end_reported: bool,
@@ -424,7 +428,6 @@ impl<S: DeviceStream> Connection<S> {
             next_search: None,
             current: None,
             failed: Vec::new(),
-            switch_to: None,
             lost: None,
             is_end_reported: false,
         }
@@ -460,7 +463,6 @@ impl<S: DeviceStream> Connection<S> {
     /// Looks for the best device again at the next poll, also among those that failed.
     pub(crate) fn reopen(&mut self, now: Instant) {
         self.failed.clear();
-        self.switch_to = None;
         self.next_search = None;
         match &self.state {
             State::Running { .. } => self.begin_fade_out(now),
@@ -514,6 +516,13 @@ impl<S: DeviceStream> Connection<S> {
             State::Running { since, .. } => {
                 if now.saturating_duration_since(*since) >= MAX_RETRY_DELAY {
                     self.clear_failures();
+                } else if self.has_responded() {
+                    // It is back, so nothing has to be interrupted for it.
+                    let current = self.current.clone();
+                    if let Some(failed) = current.and_then(|device| self.find_failure(&device)) {
+                        failed.can_interrupt = false;
+                        failed.is_unresponsive = false;
+                    }
                 }
                 if self.next_search.is_none_or(|time| time <= now) {
                     self.next_search = Some(now + SEARCH_INTERVAL);
@@ -546,7 +555,9 @@ impl<S: DeviceStream> Connection<S> {
         lock(&self.shared).stream = Some(stream);
         match played {
             Err(error) => {
-                self.record_failure(now, false);
+                if let Some(device) = self.current.clone() {
+                    self.record_failure(device, now);
+                }
                 self.close();
                 self.report_loss(error.into());
                 // For the next one.
@@ -620,10 +631,18 @@ impl<S: DeviceStream> Connection<S> {
         {
             self.clear_failures();
         }
-        // One that never asked for anything did not work.
-        let callbacks = lock(&self.shared).stream.as_ref().map(S::callbacks);
-        let had_run = matches!(self.state, State::Running { .. }) && callbacks > Some(0);
-        self.record_failure(now, had_run);
+        let Some(device) = self.current.clone() else {
+            return;
+        };
+        if self.has_responded() {
+            self.record_loss(device, now);
+        } else {
+            let failed = self.record_failure(device, now);
+            if error == ConnectionError::Stalled {
+                failed.is_unresponsive = true;
+                failed.can_interrupt = false;
+            }
+        }
         self.next_search = None;
         self.close();
         self.report_loss(error);
@@ -632,6 +651,8 @@ impl<S: DeviceStream> Connection<S> {
     /// Closes the device, and keeps what it played or recorded with.
     fn close(&mut self) {
         let Some(stream) = take_stream(&self.shared) else {
+            // A backend panicked while it closed, and the stream went with it.
+            self.state = State::Ended(StopError::NotReturned);
             return;
         };
         match stream.stop() {
@@ -651,48 +672,53 @@ impl<S: DeviceStream> Connection<S> {
         }
     }
 
-    /// Notes that the device that is open failed, which worked if it `had_run`.
-    fn record_failure(&mut self, now: Instant, had_run: bool) {
-        let Some(device) = self.current.clone() else {
-            return;
-        };
-        if had_run && self.find_failure(&device).is_none() {
-            // It worked, so it is opened again at once.
-            self.failed.push(FailedDevice {
-                device,
-                failures: 0,
-                retry_at: now,
-                may_interrupt: true,
-                error: None,
-            });
-        } else {
-            // One that is lost again and again is not opened more often than one that does not open.
-            let failed = self.increment_failures(device, now);
-            failed.may_interrupt = had_run && failed.failures < MAX_LOSSES;
-        }
+    /// Returns `true` if the device that is open runs and has asked for something.
+    fn has_responded(&self) -> bool {
+        let callbacks = lock(&self.shared).stream.as_ref().map(S::callbacks);
+        matches!(self.state, State::Running { .. }) && callbacks > Some(0)
     }
 
-    /// Notes that a device failed once more, and returns what is known of it.
-    fn increment_failures(&mut self, device: Identity, now: Instant) -> &mut FailedDevice {
-        let known = self
-            .failed
-            .iter()
-            .position(|failed| failed.device.is_same(&device));
-        let place = known.unwrap_or_else(|| {
-            self.failed.push(FailedDevice {
-                device,
-                failures: 0,
-                retry_at: now,
-                may_interrupt: false,
-                error: None,
-            });
-            self.failed.len() - 1
-        });
-        let failed = &mut self.failed[place];
+    /// Notes that a device was lost after it worked.
+    fn record_loss(&mut self, device: Identity, now: Instant) {
+        let losses = self.find_or_add_failure(&device, now).losses;
+        let failed = if losses == 0 {
+            // It is opened again at once, since the time of its next try is over, and what it did
+            // before it worked does not count.
+            let failed = self.find_or_add_failure(&device, now);
+            failed.failures = 0;
+            failed
+        } else {
+            self.record_failure(device, now)
+        };
+        failed.losses = losses.saturating_add(1);
+        failed.can_interrupt = failed.losses <= MAX_LOSSES;
+    }
+
+    /// Notes that a device did not open or did nothing, and returns what is known of it.
+    fn record_failure(&mut self, device: Identity, now: Instant) -> &mut FailedDevice {
+        let failed = self.find_or_add_failure(&device, now);
         let delay = FIRST_RETRY_DELAY.saturating_mul(1 << failed.failures.min(8));
         failed.retry_at = now + delay.min(MAX_RETRY_DELAY);
         failed.failures = failed.failures.saturating_add(1);
         failed
+    }
+
+    fn find_or_add_failure(&mut self, device: &Identity, now: Instant) -> &mut FailedDevice {
+        let mut failed = self.failed.iter();
+        let known = failed.position(|failed| failed.device.is_same(device));
+        let place = known.unwrap_or_else(|| {
+            self.failed.push(FailedDevice {
+                device: device.clone(),
+                losses: 0,
+                failures: 0,
+                retry_at: now,
+                can_interrupt: false,
+                is_unresponsive: false,
+                error: None,
+            });
+            self.failed.len() - 1
+        });
+        &mut self.failed[place]
     }
 
     fn find_failure(&mut self, device: &Identity) -> Option<&mut FailedDevice> {
@@ -739,28 +765,22 @@ impl<S: DeviceStream> Connection<S> {
             .position(|(found, _)| found.is_same(current))
             // One before it with the same name may be gone.
             .or_else(|| {
-                let is_unnumbered = |device: &Identity| device.id.is_none();
+                let has_no_id = |device: &Identity| device.id.is_none();
                 let place = devices.iter().rposition(|(found, _)| {
-                    is_unnumbered(found) && is_unnumbered(current) && found.name == current.name
+                    has_no_id(found) && has_no_id(current) && found.name == current.name
                 })?;
                 current.index = devices[place].0.index;
                 Some(place)
             });
         // Some systems do not list a device that is in use. That says nothing about the others.
-        for (found, _) in &devices[..place.unwrap_or(0)] {
-            let should_try = match self.find_failure(found) {
-                None => true,
-                Some(failed) if failed.retry_at <= now => {
-                    std::mem::replace(&mut failed.may_interrupt, false)
-                }
-                Some(_) => false,
-            };
-            if should_try {
-                self.switch_to = Some(found.clone());
-                return true;
+        let mut better = devices[..place.unwrap_or(0)].iter();
+        better.any(|(found, _)| match self.find_failure(found) {
+            None => true,
+            Some(failed) if failed.retry_at <= now => {
+                std::mem::replace(&mut failed.can_interrupt, false)
             }
-        }
-        false
+            Some(_) => false,
+        })
     }
 
     /// Opens the best device that opens, if it is time to look, and returns when to look again.
@@ -785,15 +805,10 @@ impl<S: DeviceStream> Connection<S> {
             return false;
         }
         let listed: Vec<Identity> = devices.iter().map(|(device, _)| device.clone()).collect();
-        let switch_to = self.switch_to.take();
         let mut devices: Vec<_> = devices.into_iter().enumerate().collect();
-        // Those that failed come last, so that they do not delay one that works.
         devices.sort_by_key(|(_, (device, _))| {
-            let is_next = switch_to.as_ref().is_some_and(|next| next.is_same(device));
-            let has_failed = self
-                .find_failure(device)
-                .is_some_and(|failed| failed.failures > 0);
-            (!is_next, has_failed)
+            let failed = self.find_failure(device);
+            failed.is_some_and(|failed| failed.is_unresponsive)
         });
         // The best device that did not open now, and the best one that was not tried.
         let mut best_error: Option<(usize, ConnectionError)> = None;
@@ -807,7 +822,7 @@ impl<S: DeviceStream> Connection<S> {
             match self.open(device.clone(), open, &listed[..place]) {
                 Ok(()) => return true,
                 Err(error) => {
-                    self.increment_failures(device, now).error = Some(error.clone());
+                    self.record_failure(device, now).error = Some(error.clone());
                     if best_error.as_ref().is_none_or(|(best, _)| place < *best) {
                         best_error = Some((place, error));
                     }
