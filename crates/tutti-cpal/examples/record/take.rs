@@ -45,11 +45,11 @@ pub(crate) const PUNCH_OUT: Beat = Beat::new(8.0);
 /// 1000 ppm moves in a second, so it is enough for callbacks that add up to 2000 frames. With
 /// larger ones the ring can run dry: each gap is silence in the take, and the report counts
 /// the frames of it.
-const TARGET: Samples = Samples::new(2048);
-const CAPACITY: Samples = Samples::new(8192);
+const TARGET_FILL: Samples = Samples::new(2048);
+const RING_CAPACITY: Samples = Samples::new(8192);
 
 /// A device and the configuration to open it with.
-pub(crate) struct Side<'a> {
+pub(crate) struct DeviceSetup<'a> {
     pub(crate) device: &'a Device,
     pub(crate) config: StreamConfig,
 }
@@ -76,7 +76,7 @@ pub(crate) struct Report {
 
 /// Where the take is in the tap's stamps, and the counts when it was found.
 #[derive(Clone, Copy)]
-struct Take {
+struct TakePlacement {
     first: u64,
     input_dropped: u64,
     inlet_lost: u64,
@@ -95,7 +95,7 @@ pub(crate) struct Recorder<W: Write + Seek> {
     rate: SampleRate,
     /// The output frames the punches fall on.
     punches: Range<u64>,
-    take: Option<Take>,
+    take: Option<TakePlacement>,
     /// Frames of the take in the file, and how many of them are holes.
     written: u64,
     holes: u64,
@@ -106,8 +106,8 @@ impl<W: Write + Seek> Recorder<W> {
     /// Starts both streams and the transport. `monitor` plays the input on the output at
     /// -20 dB; without it the output carries only the clicks.
     pub(crate) fn start(
-        input: Side<'_>,
-        output: Side<'_>,
+        input: DeviceSetup<'_>,
+        output: DeviceSetup<'_>,
         monitor: bool,
         file: W,
     ) -> Result<Self, Box<dyn Error>> {
@@ -125,7 +125,7 @@ impl<W: Write + Seek> Recorder<W> {
         let mut transport = TransportPublisher::new(stopped);
 
         let (inlet, writer, readings) =
-            FollowingInlet::new(ChannelMap::MONO, CAPACITY, rate, TARGET);
+            FollowingInlet::new(ChannelMap::MONO, RING_CAPACITY, rate, TARGET_FILL);
         let (tap, reader) = AudioTap::new(ChannelMap::MONO, Samples::new(rate.get() as usize));
         let (metronome, controls) = Metronome::new(&transport);
         controls.level.store(Db::new(-20.0));
@@ -220,14 +220,14 @@ impl<W: Write + Seek> Recorder<W> {
             let Pull::Ready(span) = self.tap.pull(into) else {
                 break;
             };
-            self.keep(span.start, &block[..span.frames.get()])?;
+            self.write_samples(span.start, &block[..span.frames.get()])?;
         }
         Ok(self.written == self.punches.end - self.punches.start)
     }
 
     /// The tap's stamp of what was captured as the punch in was heard; `None` until it has
     /// been captured and both streams have stated a time.
-    fn placed(&self) -> Option<u64> {
+    fn find_take_start(&self) -> Option<u64> {
         let punch = Frame::new(self.punches.start);
         let heard = self.output.status().heard_at(punch)?;
         let input = self.input.status();
@@ -239,7 +239,7 @@ impl<W: Write + Seek> Recorder<W> {
     }
 
     /// Writes what of `samples`, stamped from `start` on, belongs to the take.
-    fn keep(&mut self, start: Frame, samples: &[f32]) -> Result<(), Box<dyn Error>> {
+    fn write_samples(&mut self, start: Frame, samples: &[f32]) -> Result<(), Box<dyn Error>> {
         let (start, end) = (start.get(), start.get() + samples.len() as u64);
         // The take begins no earlier than the punch.
         if end <= self.punches.start {
@@ -247,8 +247,8 @@ impl<W: Write + Seek> Recorder<W> {
         }
         let take = match self.take {
             Some(take) => take,
-            None => match self.placed() {
-                Some(first) => *self.take.insert(Take {
+            None => match self.find_take_start() {
+                Some(first) => *self.take.insert(TakePlacement {
                     first,
                     input_dropped: self.input.status().dropped,
                     inlet_lost: self.inlet.losses().lost,

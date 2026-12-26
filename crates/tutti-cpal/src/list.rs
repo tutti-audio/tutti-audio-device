@@ -4,7 +4,7 @@
 //! were made.
 
 use crate::Device;
-use crate::error::device_error;
+use crate::error::to_device_error;
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{DeviceDirection, HostId};
 use std::collections::HashSet;
@@ -51,9 +51,9 @@ const PIPEWIRE_DEFAULTS: [&str; 3] = ["sink_default", "input_default", "output_d
 impl Device {
     /// Lists the devices that play sound, to let the user choose one.
     ///
-    /// Save the [`id`](Self::id) of the chosen one, and find it again with [`output`](Self::output).
-    /// The default device is among them on some systems and not on others. Offer it as a choice of
-    /// its own, which is [`default_output`](Self::default_output).
+    /// Save the [`id`](Self::id) of the chosen one, and find it again with
+    /// [`output`](Self::output). The default device is among them on some systems and not on
+    /// others. Offer it as a choice of its own, which is [`default_output`](Self::default_output).
     ///
     /// They are those of cpal's default audio system. With the features `jack` and `asio` there can
     /// be others, whose devices come from cpal.
@@ -83,7 +83,9 @@ impl Device {
     /// ```
     pub fn outputs() -> Result<Vec<Self>, DeviceError> {
         let devices = cpal::default_host().output_devices();
-        let found = devices.map_err(device_error)?.filter_map(FoundDevice::new);
+        let found = devices
+            .map_err(to_device_error)?
+            .filter_map(FoundDevice::new);
         Ok(menu_devices(
             found.filter(|found| !found.is_program()).collect(),
         ))
@@ -92,8 +94,8 @@ impl Device {
     /// Lists the devices that record sound, to let the user choose one.
     ///
     /// PipeWire and PulseAudio can also record what an output plays. Those are left out, so that
-    /// nobody takes one for a microphone. [`input`](Self::input) opens them: on PipeWire by the id of
-    /// the output, and on PulseAudio with `.monitor` after it.
+    /// nobody takes one for a microphone. [`input`](Self::input) opens them: on PipeWire by the id
+    /// of the output, and on PulseAudio with `.monitor` after it.
     ///
     /// On PipeWire, programs that record are listed too: cpal does not tell them from microphones.
     ///
@@ -104,7 +106,9 @@ impl Device {
     /// Returns an error if the audio system does not answer.
     pub fn inputs() -> Result<Vec<Self>, DeviceError> {
         let devices = cpal::default_host().input_devices();
-        let found = devices.map_err(device_error)?.filter_map(FoundDevice::new);
+        let found = devices
+            .map_err(to_device_error)?
+            .filter_map(FoundDevice::new);
         let microphones = found.filter(|found| !found.is_output_monitor());
         Ok(menu_devices(microphones.collect()))
     }
@@ -131,7 +135,7 @@ impl Device {
     pub fn output(id: &DeviceId) -> Option<Self> {
         let host = find_host(id)?;
         let default = host.default_output_device();
-        find(id, host.output_devices().ok()?.chain(default))
+        find_device(id, host.output_devices().ok()?.chain(default))
     }
 
     /// Finds the input device with an id that was saved, or returns `None` if it is not there now.
@@ -141,7 +145,7 @@ impl Device {
     pub fn input(id: &DeviceId) -> Option<Self> {
         let host = find_host(id)?;
         let default = host.default_input_device();
-        find(id, host.input_devices().ok()?.chain(default))
+        find_device(id, host.input_devices().ok()?.chain(default))
     }
 }
 
@@ -154,7 +158,11 @@ fn find_host(id: &DeviceId) -> Option<cpal::Host> {
 /// Returns the id of a device, or `None` if the device is gone.
 pub(crate) fn device_id(device: &cpal::Device) -> Option<DeviceId> {
     let id = device.id().ok()?;
-    Some(stable_id(id.host().name(), &id.to_string(), alsa_card_name))
+    Some(to_stable_id(
+        id.host().name(),
+        &id.to_string(),
+        alsa_card_name,
+    ))
 }
 
 /// A device of cpal and what the choice needs to know of it. The tests have other devices.
@@ -205,13 +213,13 @@ impl<D> FoundDevice<D> {
     fn find_converting<'a>(&self, all: &'a [Self]) -> Option<&'a D> {
         let name = self.id.as_str().strip_prefix("alsa:hw:")?;
         let name = format!("alsa:plughw:{name}");
-        let same = all.iter().find(|other| other.id.as_str() == name);
-        same.map(|other| &other.device)
+        let converting = all.iter().find(|other| other.id.as_str() == name);
+        converting.map(|other| &other.device)
     }
 }
 
 /// Finds a device by its own id, or by the one that cpal has for it.
-fn find(id: &DeviceId, devices: impl Iterator<Item = cpal::Device>) -> Option<Device> {
+fn find_device(id: &DeviceId, devices: impl Iterator<Item = cpal::Device>) -> Option<Device> {
     let all: Vec<_> = devices.filter_map(FoundDevice::new).collect();
     let cpal_id = cpal::DeviceId::from_str(id.as_str()).ok()?;
     let is_same = |found: &&FoundDevice<_>| found.id == *id || found.name == cpal_id.id();
@@ -231,14 +239,14 @@ fn menu_devices(all: Vec<FoundDevice<cpal::Device>>) -> Vec<Device> {
 
 /// Leaves out what is there twice, or is no device.
 fn without_duplicates<D>(all: &[FoundDevice<D>]) -> impl Iterator<Item = &FoundDevice<D>> {
-    let mut seen = HashSet::new();
+    let mut seen_ids = HashSet::new();
     all.iter()
         .filter(|found| !is_duplicate(found.host, &found.name))
-        .filter(move |found| seen.insert(&found.id))
+        .filter(move |found| seen_ids.insert(&found.id))
 }
 
 /// Returns the id to save for cpal's `id` of a device of `host`.
-fn stable_id(host: &str, id: &str, card_name: impl FnOnce(u32) -> Option<String>) -> DeviceId {
+fn to_stable_id(host: &str, id: &str, card_name: impl FnOnce(u32) -> Option<String>) -> DeviceId {
     match host {
         "ALSA" => DeviceId::new(with_card_name(id, card_name)),
         _ => DeviceId::new(id),
@@ -330,14 +338,14 @@ mod tests {
     }
 
     /// A device with its number in the list for a device.
-    fn found(device: usize, host: &'static str, name: &str) -> FoundDevice<usize> {
+    fn fake_device(device: usize, host: &'static str, name: &str) -> FoundDevice<usize> {
         let id = format!("{}:{name}", host.to_lowercase());
         let card_name = |number| (number == 0).then(|| "Audio".to_owned());
         FoundDevice {
             device,
             host,
             name: name.to_owned(),
-            id: stable_id(host, &id, card_name),
+            id: to_stable_id(host, &id, card_name),
             direction: None,
         }
     }
@@ -356,7 +364,7 @@ mod tests {
         ];
         let all = (0..)
             .zip(names)
-            .map(|(index, name)| found(index, "ALSA", name));
+            .map(|(index, name)| fake_device(index, "ALSA", name));
         let all: Vec<_> = all.collect();
         let menu = without_duplicates(&all).map(|found| (found.device, found.id.as_str()));
         let expected = [
@@ -377,7 +385,7 @@ mod tests {
     fn the_two_kinds_of_pipewire_are_told_apart() {
         let node = |direction| FoundDevice {
             direction: Some(direction),
-            ..found(0, "PipeWire", "node")
+            ..fake_device(0, "PipeWire", "node")
         };
         let speakers = node(DeviceDirection::Duplex);
         assert!(speakers.is_output_monitor() && !speakers.is_program());
@@ -387,9 +395,9 @@ mod tests {
 
     #[test]
     fn what_an_output_plays_is_no_microphone() {
-        assert!(found(0, "PulseAudio", "alsa_output.pci.monitor").is_output_monitor());
-        assert!(!found(0, "PulseAudio", "alsa_input.pci").is_output_monitor());
-        assert!(!found(0, "CoreAudio", "phone.monitor").is_output_monitor());
+        assert!(fake_device(0, "PulseAudio", "alsa_output.pci.monitor").is_output_monitor());
+        assert!(!fake_device(0, "PulseAudio", "alsa_input.pci").is_output_monitor());
+        assert!(!fake_device(0, "CoreAudio", "phone.monitor").is_output_monitor());
     }
 
     /// Only checks something on a computer whose audio system lists a device.

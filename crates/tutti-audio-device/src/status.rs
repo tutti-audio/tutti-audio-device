@@ -99,7 +99,7 @@ pub struct Status {
     /// the callback's.
     pub latency: Option<Duration>,
     /// From the newest callback with a playback time.
-    heard: Option<TimedFrame>,
+    heard_frame: Option<TimedFrame>,
     /// Whether the graph renders nothing after `next_frame`, since the sound was faded out.
     is_stopped: bool,
     /// The first frame since the stream was opened, or since the sound was faded out.
@@ -110,7 +110,7 @@ impl Status {
     /// Moves the times by `offset`, by which the latency is longer than the backend reported.
     pub(crate) fn add_latency(&mut self, offset: Seconds) {
         self.latency = self.latency.map(|latency| add_offset(latency, offset));
-        self.heard = self.heard.and_then(|heard| heard.with_offset(offset));
+        self.heard_frame = self.heard_frame.and_then(|heard| heard.with_offset(offset));
     }
 
     /// Returns the first frame at which a change sent now can still take effect.
@@ -178,7 +178,7 @@ impl Status {
         if self.is_stopped && frame > self.next_frame {
             return None;
         }
-        self.heard?.instant_at(frame)
+        self.heard_frame?.instant_at(frame)
     }
 
     /// Returns the frame heard at time `at`, to the nearest frame.
@@ -201,7 +201,7 @@ impl Status {
     /// ```
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
-        let frame = self.heard?.frame_at(at);
+        let frame = self.heard_frame?.frame_at(at);
         if self.start_frame == Frame::ZERO && !self.is_stopped {
             return frame;
         }
@@ -257,13 +257,13 @@ pub struct InputStatus {
     /// callback's.
     pub latency: Option<Duration>,
     /// From the newest callback with a capture time.
-    captured: Option<TimedFrame>,
+    captured_frame: Option<TimedFrame>,
     /// The device frames of the callbacks that have ended.
-    done: u64,
+    ended_frames: u64,
     /// The end of the newest callback that dropped frames.
-    drop_end: u64,
+    last_drop_end: u64,
     /// The frames the writer had accepted when this stream took it.
-    pub(crate) before: u64,
+    pub(crate) accepted_before: u64,
 }
 
 impl InputStatus {
@@ -271,8 +271,8 @@ impl InputStatus {
     pub(crate) fn add_latency(&mut self, offset: Seconds) {
         self.latency = self.latency.map(|latency| add_offset(latency, offset));
         // A longer latency means that a frame was recorded earlier.
-        self.captured = self
-            .captured
+        self.captured_frame = self
+            .captured_frame
             .and_then(|captured| captured.with_offset(-offset));
     }
 
@@ -295,7 +295,7 @@ impl InputStatus {
     /// ```
     #[must_use]
     pub fn captured_at(&self, frame: Frame) -> Option<Instant> {
-        self.captured?.instant_at(frame)
+        self.captured_frame?.instant_at(frame)
     }
 
     /// Returns the frame recorded at time `at`, to the nearest frame.
@@ -304,7 +304,7 @@ impl InputStatus {
     /// before frame 0 was recorded. [`accepted_frame`](Self::accepted_frame) has an example.
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
-        self.captured?.frame_at(at)
+        self.captured_frame?.frame_at(at)
     }
 
     /// Returns the number the inlet uses for device frame `frame`.
@@ -334,7 +334,8 @@ impl InputStatus {
     #[must_use]
     pub fn accepted_frame(&self, frame: Frame) -> Option<u64> {
         let frame = frame.get();
-        (self.drop_end <= frame && frame < self.done).then(|| self.before + frame - self.dropped)
+        (self.last_drop_end <= frame && frame < self.ended_frames)
+            .then(|| self.accepted_before + frame - self.dropped)
     }
 }
 
@@ -348,7 +349,7 @@ struct TimedFrame {
 
 impl TimedFrame {
     /// The time of `frame`, at `nanos` on the stream's clock, which reads `stream_now` at
-    /// `now`; `None` for `NONE` and for a time `Instant` cannot hold.
+    /// `now`; `None` for `UNKNOWN_NANOS` and for a time `Instant` cannot hold.
     fn new(
         rate: SampleRate,
         frame: u64,
@@ -356,7 +357,7 @@ impl TimedFrame {
         stream_now: Duration,
         now: Instant,
     ) -> Option<Self> {
-        if nanos == NONE {
+        if nanos == UNKNOWN_NANOS {
             return None;
         }
         let time = Duration::from_nanos(nanos);
@@ -399,12 +400,12 @@ impl TimedFrame {
 }
 
 /// No value: no latency, or no timed callback yet.
-const NONE: u64 = u64::MAX;
+const UNKNOWN_NANOS: u64 = u64::MAX;
 
 /// What the callback publishes: words only, so that it crosses the seqlock as it is.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct Counts {
+pub(crate) struct OutputCounts {
     callbacks: u64,
     frames: u64,
     next_frame: u64,
@@ -422,12 +423,12 @@ pub(crate) struct Counts {
     unrouted: u64,
     latency_nanos: u64,
     /// The first frame of the newest timed callback, and when it is heard on the stream's
-    /// clock; `playback_nanos` is `NONE` before one.
+    /// clock; `playback_nanos` is `UNKNOWN_NANOS` before one.
     timed_frame: u64,
     playback_nanos: u64,
 }
 
-impl Counts {
+impl OutputCounts {
     /// The counts of a stream that has not called back: the renderer is at `frame` and the
     /// stream's buffer is `buffer` frames.
     fn initial(frame: u64, buffer: usize) -> Self {
@@ -438,8 +439,8 @@ impl Counts {
             max_callback: buffer as u64,
             is_stopped: 0,
             start_frame: frame,
-            latency_nanos: NONE,
-            playback_nanos: NONE,
+            latency_nanos: UNKNOWN_NANOS,
+            playback_nanos: UNKNOWN_NANOS,
             ..Self::zeroed()
         }
     }
@@ -447,27 +448,27 @@ impl Counts {
 
 /// The callback's side: the counts it adds to and the cell it publishes them in.
 pub(crate) struct StatusWriter {
-    counts: Counts,
+    counts: OutputCounts,
     /// Whether the sizes in `counts` are those of a callback, not the expected ones.
-    has_size: bool,
-    cell: SeqLockWriter<Counts>,
+    has_callback_size: bool,
+    cell: SeqLockWriter<OutputCounts>,
 }
 
 /// The control side's end of a cell.
-pub(crate) struct StatusReader<C: Pod = Counts> {
+pub(crate) struct StatusReader<C: Pod = OutputCounts> {
     cell: SeqLockReader<C>,
     /// The newest reading taken, for one the writer overlaps.
-    last: Cell<C>,
+    last_reading: Cell<C>,
     rate: SampleRate,
 }
 
 /// A cell that holds `counts`, and the reader of it.
-fn channel<C: Pod>(counts: C, rate: SampleRate) -> (SeqLockWriter<C>, StatusReader<C>) {
+fn counts_channel<C: Pod>(counts: C, rate: SampleRate) -> (SeqLockWriter<C>, StatusReader<C>) {
     let mut cell = SeqLockWriter::new();
     cell.write(counts);
     let reader = StatusReader {
         cell: cell.reader(),
-        last: Cell::new(counts),
+        last_reading: Cell::new(counts),
         rate,
     };
     (cell, reader)
@@ -475,11 +476,11 @@ fn channel<C: Pod>(counts: C, rate: SampleRate) -> (SeqLockWriter<C>, StatusRead
 
 impl<C: Pod> StatusReader<C> {
     /// The newest counts. Never waits.
-    fn latest(&self) -> C {
+    fn latest_counts(&self) -> C {
         if let Some(counts) = self.cell.read() {
-            self.last.set(counts);
+            self.last_reading.set(counts);
         }
-        self.last.get()
+        self.last_reading.get()
     }
 }
 
@@ -489,11 +490,11 @@ pub(crate) fn status_channel(
     frame: u64,
     buffer: usize,
 ) -> (StatusWriter, StatusReader) {
-    let counts = Counts::initial(frame, buffer);
-    let (cell, status_reader) = channel(counts, rate);
+    let counts = OutputCounts::initial(frame, buffer);
+    let (cell, status_reader) = counts_channel(counts, rate);
     let status_writer = StatusWriter {
         counts,
-        has_size: false,
+        has_callback_size: false,
         cell,
     };
     (status_writer, status_reader)
@@ -526,13 +527,13 @@ impl StatusWriter {
             && size > 0
         {
             let max = max as u64;
-            if self.has_size {
+            if self.has_callback_size {
                 counts.min_callback = counts.min_callback.min(size);
                 counts.max_callback = counts.max_callback.max(max);
             } else {
                 (counts.min_callback, counts.max_callback) = (size, max);
             }
-            self.has_size = true;
+            self.has_callback_size = true;
         }
         // Without a new frame there is nothing to say about when frames are heard.
         let is_stopped = matches!(callback, CallbackSize::Cut);
@@ -543,12 +544,12 @@ impl StatusWriter {
         counts.callbacks += 1;
         counts.frames += size;
         counts.next_frame = frame + size;
-        counts.latency_nanos = NONE;
+        counts.latency_nanos = UNKNOWN_NANOS;
         if let Some((latency, playback)) = timing {
-            counts.latency_nanos = nanos(latency);
+            counts.latency_nanos = to_nanos(latency);
             if !is_stopped || size > 0 {
                 counts.timed_frame = frame;
-                counts.playback_nanos = nanos(playback);
+                counts.playback_nanos = to_nanos(playback);
             }
         }
         self.cell.write(*counts);
@@ -557,7 +558,7 @@ impl StatusWriter {
     /// The callback ends, having taken `took` for frames that play for `budget` seconds.
     pub(crate) fn finish(&mut self, budget: f64, took: Duration, clipped: u64, unrouted: u64) {
         let counts = &mut self.counts;
-        counts.busy_nanos = counts.busy_nanos.saturating_add(nanos(took));
+        counts.busy_nanos = counts.busy_nanos.saturating_add(to_nanos(took));
         counts.clipped = counts.clipped.saturating_add(clipped);
         counts.unrouted = counts.unrouted.saturating_add(unrouted);
         counts.rendered = counts.next_frame;
@@ -570,17 +571,17 @@ impl StatusWriter {
     }
 }
 
-fn nanos(duration: Duration) -> u64 {
-    // Short of `NONE`, five centuries in.
+fn to_nanos(duration: Duration) -> u64 {
+    // Short of `UNKNOWN_NANOS`, five centuries in.
     u64::try_from(duration.as_nanos())
-        .unwrap_or(NONE - 1)
-        .min(NONE - 1)
+        .unwrap_or(UNKNOWN_NANOS - 1)
+        .min(UNKNOWN_NANOS - 1)
 }
 
 impl StatusReader {
     /// The newest reading, with the stream's clock reading `stream_now` at `now`.
     pub(crate) fn read(&self, stream_now: Duration, now: Instant) -> Status {
-        let counts = self.latest();
+        let counts = self.latest_counts();
         let heard = TimedFrame::new(
             self.rate,
             counts.timed_frame,
@@ -602,16 +603,16 @@ impl StatusReader {
             unrouted: counts.unrouted,
             dropouts: 0,
             events_lost: 0,
-            latency: (counts.latency_nanos != NONE)
+            latency: (counts.latency_nanos != UNKNOWN_NANOS)
                 .then(|| Duration::from_nanos(counts.latency_nanos)),
-            heard,
+            heard_frame: heard,
             is_stopped: counts.is_stopped != 0,
             start_frame: Frame::new(counts.start_frame),
         }
     }
 }
 
-/// As [`Counts`], for capture.
+/// As [`OutputCounts`], for capture.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct InputCounts {
@@ -622,8 +623,8 @@ pub(crate) struct InputCounts {
     latency_nanos: u64,
     timed_frame: u64,
     capture_nanos: u64,
-    done: u64,
-    drop_end: u64,
+    ended_frames: u64,
+    last_drop_end: u64,
 }
 
 /// The input callback's side.
@@ -636,11 +637,11 @@ pub(crate) fn input_status_channel(
     rate: SampleRate,
 ) -> (InputStatusWriter, StatusReader<InputCounts>) {
     let counts = InputCounts {
-        latency_nanos: NONE,
-        capture_nanos: NONE,
+        latency_nanos: UNKNOWN_NANOS,
+        capture_nanos: UNKNOWN_NANOS,
         ..InputCounts::zeroed()
     };
-    let (cell, status_reader) = channel(counts, rate);
+    let (cell, status_reader) = counts_channel(counts, rate);
     (InputStatusWriter { counts, cell }, status_reader)
 }
 
@@ -654,10 +655,10 @@ impl InputStatusWriter {
         capture: Option<Duration>,
     ) {
         let counts = &mut self.counts;
-        counts.latency_nanos = latency.map_or(NONE, nanos);
+        counts.latency_nanos = latency.map_or(UNKNOWN_NANOS, to_nanos);
         if let Some(capture) = capture {
             counts.timed_frame = counts.frames;
-            counts.capture_nanos = nanos(capture);
+            counts.capture_nanos = to_nanos(capture);
         }
         counts.callbacks += 1;
         counts.frames += frames as u64;
@@ -667,11 +668,11 @@ impl InputStatusWriter {
     /// The callback ends, having taken `took` and dropped `dropped` frames.
     pub(crate) fn finish(&mut self, took: Duration, dropped: u64) {
         let counts = &mut self.counts;
-        counts.busy_nanos = counts.busy_nanos.saturating_add(nanos(took));
+        counts.busy_nanos = counts.busy_nanos.saturating_add(to_nanos(took));
         counts.dropped = counts.dropped.saturating_add(dropped);
-        counts.done = counts.frames;
+        counts.ended_frames = counts.frames;
         if dropped > 0 {
-            counts.drop_end = counts.frames;
+            counts.last_drop_end = counts.frames;
         }
         self.cell.write(*counts);
     }
@@ -679,7 +680,7 @@ impl InputStatusWriter {
 
 impl StatusReader<InputCounts> {
     pub(crate) fn read(&self, stream_now: Duration, now: Instant) -> InputStatus {
-        let counts = self.latest();
+        let counts = self.latest_counts();
         let captured = TimedFrame::new(
             self.rate,
             counts.timed_frame,
@@ -694,12 +695,12 @@ impl StatusReader<InputCounts> {
             busy: Duration::from_nanos(counts.busy_nanos),
             dropouts: 0,
             events_lost: 0,
-            latency: (counts.latency_nanos != NONE)
+            latency: (counts.latency_nanos != UNKNOWN_NANOS)
                 .then(|| Duration::from_nanos(counts.latency_nanos)),
-            captured,
-            done: counts.done,
-            drop_end: counts.drop_end,
-            before: 0,
+            captured_frame: captured,
+            ended_frames: counts.ended_frames,
+            last_drop_end: counts.last_drop_end,
+            accepted_before: 0,
         }
     }
 }
@@ -723,7 +724,7 @@ mod tests {
 
     const RATE: SampleRate = SampleRate::HZ_48000;
 
-    fn read(status_reader: &StatusReader, stream_now: u64, now: Instant) -> Status {
+    fn read_status(status_reader: &StatusReader, stream_now: u64, now: Instant) -> Status {
         status_reader.read(Duration::from_millis(stream_now), now)
     }
 
@@ -731,7 +732,7 @@ mod tests {
     fn a_frame_is_heard_at_its_distance_from_the_timed_one() {
         let (mut status_writer, status_reader) = status_channel(RATE, 1000, 480);
         let now = Instant::now();
-        let status = read(&status_reader, 0, now);
+        let status = read_status(&status_reader, 0, now);
         assert_eq!(status.heard_at(Frame::new(1000)), None);
         assert_eq!(status.frame_at(now), None);
         assert_eq!(status.latency, None);
@@ -740,7 +741,7 @@ mod tests {
         let timing = (Duration::from_millis(30), Duration::from_millis(530));
         status_writer.start(1000, 480, CallbackSize::Whole { max: 480 }, Some(timing));
         // Read when the stream's clock is at 510 ms: 20 ms before the frame is heard.
-        let status = read(&status_reader, 510, now);
+        let status = read_status(&status_reader, 510, now);
         let ms = Duration::from_millis;
         assert_eq!(status.latency, Some(ms(30)));
         assert_eq!(status.heard_at(Frame::new(1000)), Some(now + ms(20)));
@@ -752,7 +753,7 @@ mod tests {
         assert_eq!(status.frame_at(now), Some(Frame::new(1000)));
         assert_eq!(status.frame_at(now - ms(50)), Some(Frame::new(1000)));
         // Read after the frame was heard.
-        let status = read(&status_reader, 540, now);
+        let status = read_status(&status_reader, 540, now);
         assert_eq!(status.heard_at(Frame::new(1000)), Some(now - ms(10)));
     }
 
@@ -763,7 +764,7 @@ mod tests {
         let ms = Duration::from_millis;
         let whole = CallbackSize::Whole { max: 480 };
         status_writer.start(0, 480, whole, Some((ms(30), ms(530))));
-        let status = read(&status_reader, 510, now);
+        let status = read_status(&status_reader, 510, now);
         assert_eq!(status.frame_at(now), None);
         assert_eq!(status.frame_at(now + ms(20)), Some(Frame::new(0)));
     }
@@ -772,13 +773,19 @@ mod tests {
     fn frames_count_as_rendered_when_their_callback_ends() {
         let (mut status_writer, status_reader) = status_channel(RATE, 1000, 480);
         let now = Instant::now();
-        assert_eq!(read(&status_reader, 0, now).rendered, Frame::new(1000));
+        assert_eq!(
+            read_status(&status_reader, 0, now).rendered,
+            Frame::new(1000)
+        );
         status_writer.start(1000, 480, CallbackSize::Whole { max: 480 }, None);
-        let status = read(&status_reader, 0, now);
+        let status = read_status(&status_reader, 0, now);
         assert_eq!(status.rendered, Frame::new(1000));
         assert_eq!(status.next_frame, Frame::new(1480));
         status_writer.finish(0.01, Duration::ZERO, 0, 0);
-        assert_eq!(read(&status_reader, 0, now).rendered, Frame::new(1480));
+        assert_eq!(
+            read_status(&status_reader, 0, now).rendered,
+            Frame::new(1480)
+        );
     }
 
     #[test]
@@ -793,7 +800,7 @@ mod tests {
             Some((ms(10), ms(100))),
         );
         status_writer.start(480, 480, CallbackSize::Whole { max: 480 }, None);
-        let status = read(&status_reader, 100, now);
+        let status = read_status(&status_reader, 100, now);
         assert_eq!(status.latency, None);
         assert_eq!(status.heard_at(Frame::new(480)), Some(now + ms(10)));
     }
@@ -807,7 +814,7 @@ mod tests {
         status_writer.finish(0.01, ms(4), 0, 0);
         status_writer.finish(0.01, ms(15), 2, 1);
         status_writer.finish(0.01, ms(10), 1, 0);
-        let status = read(&status_reader, 0, now);
+        let status = read_status(&status_reader, 0, now);
         assert_eq!(status.busy, ms(29));
         assert_eq!(status.peak_load, 1.5);
         assert_eq!(status.over_budget, 1);

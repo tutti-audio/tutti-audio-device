@@ -1,6 +1,6 @@
 //! Graphs of one source node and a fake device to play them on.
 
-use crate::fake::Fake;
+use crate::fake::FakeCard;
 use std::sync::Arc;
 use std::time::Duration;
 use tutti_cpal::cpal::SizedSample;
@@ -16,11 +16,11 @@ use tutti_cpal::tutti_audio_device::{Output, Routing};
 pub(crate) const BLOCK: usize = 512;
 
 /// The key of the source and of the graph output it plays into.
-pub(crate) fn source() -> NodeKey {
+pub(crate) fn source_key() -> NodeKey {
     NodeKey::new(1)
 }
 
-pub(crate) fn speaker() -> NodeKey {
+pub(crate) fn speaker_key() -> NodeKey {
     NodeKey::new(2)
 }
 
@@ -29,7 +29,7 @@ pub(crate) type Signal = Arc<dyn Fn(u64, usize) -> f32 + Send + Sync>;
 
 /// A frame's count in steps of 2^-20, and each channel an eighth above the one before: exact in
 /// an `f32` for the frames a test renders.
-pub(crate) fn ramp() -> Signal {
+pub(crate) fn ramp_signal() -> Signal {
     Arc::new(|frame, channel| frame as f32 / 1_048_576.0 + channel as f32 / 8.0)
 }
 
@@ -68,16 +68,16 @@ impl Processor<f32> for SourceProcessor {
 }
 
 /// A committed graph in which a `map` source plays into an output of the same width.
-pub(crate) fn graph(
+pub(crate) fn build_graph(
     map: ChannelMap,
     signal: Signal,
     mode: RenderMode,
 ) -> (Renderer<f32>, Graph<f32>) {
-    graph_in_blocks(map, signal, mode, BLOCK)
+    build_graph_in_blocks(map, signal, mode, BLOCK)
 }
 
-/// As [`graph`], with a largest block of `block` frames.
-pub(crate) fn graph_in_blocks(
+/// As [`build_graph`], with a largest block of `block` frames.
+pub(crate) fn build_graph_in_blocks(
     map: ChannelMap,
     signal: Signal,
     mode: RenderMode,
@@ -92,20 +92,25 @@ pub(crate) fn graph_in_blocks(
         .unwrap();
     let mut graph = parts.graph;
     let declaration = graph
-        .add(source(), Source { map, signal })
+        .add(source_key(), Source { map, signal })
         .map_err(|error| error.to_string())
         .unwrap();
     let [out] = declaration.audio_outputs().indices().unwrap();
-    let sink = graph.add_output(speaker(), map).unwrap();
+    let sink = graph.add_output(speaker_key(), map).unwrap();
     graph
-        .connect(Wire::audio(Port::new(source(), out), sink))
+        .connect(Wire::audio(Port::new(source_key(), out), sink))
         .unwrap();
     graph.commit().unwrap();
     (parts.renderer, graph)
 }
 
 /// Adds another source, `source`, that plays into another mono output, `output`.
-pub(crate) fn add_mono(graph: &mut Graph<f32>, source: NodeKey, output: NodeKey, signal: Signal) {
+pub(crate) fn add_mono_source(
+    graph: &mut Graph<f32>,
+    source: NodeKey,
+    output: NodeKey,
+    signal: Signal,
+) {
     let map = ChannelMap::MONO;
     let declaration = graph
         .add(source, Source { map, signal })
@@ -120,7 +125,7 @@ pub(crate) fn add_mono(graph: &mut Graph<f32>, source: NodeKey, output: NodeKey,
 }
 
 /// A configuration for `channels` channels of 32-bit floats.
-pub(crate) fn config(channels: u16) -> StreamConfig {
+pub(crate) fn stream_config(channels: u16) -> StreamConfig {
     StreamConfig {
         channels: ChannelMap::default_for(ChannelCount::from_count(channels)),
         sample_rate: SampleRate::HZ_48000,
@@ -130,8 +135,8 @@ pub(crate) fn config(channels: u16) -> StreamConfig {
 }
 
 /// A playing output on a fake device.
-pub(crate) struct Rig {
-    pub(crate) fake: Fake,
+pub(crate) struct TestOutput {
+    pub(crate) card: FakeCard,
     pub(crate) output: Output<f32>,
     // Dropped after `output`, which holds the renderer.
     pub(crate) graph: Graph<f32>,
@@ -143,36 +148,37 @@ pub(crate) fn play(
     channels: u16,
     format: SampleFormat,
     routing: Routing,
-) -> Rig {
-    play_on(Fake::new(), map, signal, channels, format, routing)
+) -> TestOutput {
+    play_on(FakeCard::new(), map, signal, channels, format, routing)
 }
 
-/// As [`play`], on `fake`.
+/// As [`play`], on `card`.
 pub(crate) fn play_on(
-    fake: Fake,
+    card: FakeCard,
     map: ChannelMap,
     signal: Signal,
     channels: u16,
     format: SampleFormat,
     routing: Routing,
-) -> Rig {
-    let (renderer, graph) = graph(map, signal, RenderMode::Realtime);
+) -> TestOutput {
+    let (renderer, graph) = build_graph(map, signal, RenderMode::Realtime);
     let config = StreamConfig {
         format,
-        ..config(channels)
+        ..stream_config(channels)
     };
-    let output = Output::open(&fake.device(), config, routing, renderer).unwrap();
+    let output = Output::open(&card.to_device(), config, routing, renderer).unwrap();
     output.play().unwrap();
-    Rig {
-        fake,
+    TestOutput {
+        card,
         output,
         graph,
     }
 }
 
-impl Rig {
+impl TestOutput {
     /// Calls the callback for `buffer`, with times that do not matter to the test.
-    pub(crate) fn call<T: SizedSample>(&self, buffer: &mut [T]) {
-        self.fake.output(buffer, Duration::ZERO, Duration::ZERO);
+    pub(crate) fn call_output<T: SizedSample>(&self, buffer: &mut [T]) {
+        self.card
+            .call_output(buffer, Duration::ZERO, Duration::ZERO);
     }
 }

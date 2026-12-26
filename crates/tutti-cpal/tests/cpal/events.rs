@@ -1,7 +1,7 @@
 //! What a stream reports.
 
-use crate::fake::Fake;
-use crate::rig::{Rig, Signal, play, ramp, speaker};
+use crate::fake::FakeCard;
+use crate::setup::{Signal, TestOutput, play, ramp_signal, speaker_key};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -12,11 +12,11 @@ use tutti_cpal::tutti_audio_device::tutti_graph::ChannelMap;
 use tutti_cpal::tutti_audio_device::{DeviceErrorKind, Event, Routing};
 use tutti_rt_notify::{Listener, Notifiers};
 
-fn front() -> Routing {
-    Routing::new().connect(speaker(), 0, 0)
+fn front_routing() -> Routing {
+    Routing::new().connect(speaker_key(), 0, 0)
 }
 
-fn kind(event: Option<Event>) -> (bool, DeviceErrorKind) {
+fn loss_and_kind(event: Option<Event>) -> (bool, DeviceErrorKind) {
     match event {
         Some(Event::Lost(error)) => (true, error.kind()),
         Some(Event::Notice(error)) => (false, error.kind()),
@@ -26,8 +26,14 @@ fn kind(event: Option<Event>) -> (bool, DeviceErrorKind) {
 
 #[test]
 fn an_error_is_a_loss_a_notice_or_a_counted_dropout() {
-    let rig = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
-    assert!(rig.output.next_event().is_none());
+    let playing = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
+    assert!(playing.output.next_event().is_none());
     for (error, lost) in [
         (ErrorKind::DeviceNotAvailable, DeviceErrorKind::NotAvailable),
         (ErrorKind::StreamInvalidated, DeviceErrorKind::Invalidated),
@@ -37,35 +43,49 @@ fn an_error_is_a_loss_a_notice_or_a_counted_dropout() {
         ),
     ] {
         // A stream is lost once, so each loss is a stream of its own.
-        let rig = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
-        rig.fake.error(Error::new(error));
-        assert_eq!(kind(rig.output.next_event()), (true, lost));
+        let playing = play(
+            ChannelMap::MONO,
+            ramp_signal(),
+            1,
+            SampleFormat::F32,
+            front_routing(),
+        );
+        playing.card.call_error(Error::new(error));
+        assert_eq!(loss_and_kind(playing.output.next_event()), (true, lost));
     }
     for (error, notice) in [
         (ErrorKind::DeviceChanged, DeviceErrorKind::Moved),
         (ErrorKind::RealtimeDenied, DeviceErrorKind::RealtimeDenied),
         (ErrorKind::BackendError, DeviceErrorKind::Other),
     ] {
-        rig.fake.error(Error::new(error));
-        assert_eq!(kind(rig.output.next_event()), (false, notice));
+        playing.card.call_error(Error::new(error));
+        assert_eq!(loss_and_kind(playing.output.next_event()), (false, notice));
     }
-    rig.fake.error(Error::new(ErrorKind::Xrun));
-    rig.fake.error(Error::new(ErrorKind::Xrun));
-    assert!(rig.output.next_event().is_none());
-    let status = rig.output.status();
+    playing.card.call_error(Error::new(ErrorKind::Xrun));
+    playing.card.call_error(Error::new(ErrorKind::Xrun));
+    assert!(playing.output.next_event().is_none());
+    let status = playing.output.status();
     assert_eq!((status.dropouts, status.events_lost), (2, 0));
 }
 
 #[test]
 fn a_flood_of_notices_does_not_hide_the_loss() {
-    let rig = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
+    let playing = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
     for _ in 0..100 {
-        rig.fake.error(Error::new(ErrorKind::BackendError));
+        playing.card.call_error(Error::new(ErrorKind::BackendError));
     }
-    rig.fake.error(Error::new(ErrorKind::DeviceNotAvailable));
-    assert_eq!(rig.output.status().events_lost, 100 - 16);
+    playing
+        .card
+        .call_error(Error::new(ErrorKind::DeviceNotAvailable));
+    assert_eq!(playing.output.status().events_lost, 100 - 16);
     assert_eq!(
-        kind(rig.output.next_event()),
+        loss_and_kind(playing.output.next_event()),
         (true, DeviceErrorKind::NotAvailable)
     );
 }
@@ -73,8 +93,8 @@ fn a_flood_of_notices_does_not_hide_the_loss() {
 /// A dropout, a reroute and a loss from the thread that renders, inside the data callback.
 #[test]
 fn an_error_from_inside_the_data_callback_is_taken_without_allocating() {
-    let fake = Fake::new();
-    let inside = fake.clone();
+    let card = FakeCard::new();
+    let card_in_callback = card.clone();
     let signal: Signal = Arc::new(move |frame, _| {
         if frame == 0 {
             for kind in [
@@ -82,34 +102,34 @@ fn an_error_from_inside_the_data_callback_is_taken_without_allocating() {
                 ErrorKind::DeviceChanged,
                 ErrorKind::DeviceNotAvailable,
             ] {
-                inside.error(Error::new(kind));
+                card_in_callback.call_error(Error::new(kind));
             }
         }
         0.0
     });
-    let rig = crate::rig::play_on(
-        fake,
+    let playing = crate::setup::play_on(
+        card,
         ChannelMap::MONO,
         signal,
         1,
         SampleFormat::F32,
-        front(),
+        front_routing(),
     );
     let mut buffer = [0.0_f32; 64];
-    assert_no_alloc::assert_no_alloc(|| rig.call(&mut buffer));
-    assert_eq!(rig.output.status().dropouts, 1);
+    assert_no_alloc::assert_no_alloc(|| playing.call_output(&mut buffer));
+    assert_eq!(playing.output.status().dropouts, 1);
     assert_eq!(
-        kind(rig.output.next_event()),
+        loss_and_kind(playing.output.next_event()),
         (true, DeviceErrorKind::NotAvailable)
     );
     assert_eq!(
-        kind(rig.output.next_event()),
+        loss_and_kind(playing.output.next_event()),
         (false, DeviceErrorKind::Moved)
     );
 }
 
 /// Whether `listener` was notified since it was last asked.
-fn notified(listener: &mut Listener) -> bool {
+fn was_notified(listener: &mut Listener) -> bool {
     let mut context = Context::from_waker(Waker::noop());
     pin!(listener.notified()).poll(&mut context).is_ready()
 }
@@ -118,16 +138,22 @@ fn notified(listener: &mut Listener) -> bool {
 fn a_report_notifies_and_a_dropout_does_not() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
-    let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
+    let TestOutput { output, card, .. } = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
     // Reported before there is a notifier.
-    fake.error(Error::new(ErrorKind::DeviceChanged));
+    card.call_error(Error::new(ErrorKind::DeviceChanged));
     let output = output.with_notifier(notifier);
-    assert!(notified(&mut listener));
+    assert!(was_notified(&mut listener));
     assert!(output.next_event().is_some());
-    fake.error(Error::new(ErrorKind::Xrun));
-    assert!(!notified(&mut listener));
-    fake.error(Error::new(ErrorKind::DeviceNotAvailable));
-    assert!(notified(&mut listener));
+    card.call_error(Error::new(ErrorKind::Xrun));
+    assert!(!was_notified(&mut listener));
+    card.call_error(Error::new(ErrorKind::DeviceNotAvailable));
+    assert!(was_notified(&mut listener));
     assert!(output.next_event().is_some());
     assert!(!output.is_closed());
 }
@@ -136,19 +162,31 @@ fn a_report_notifies_and_a_dropout_does_not() {
 fn a_report_notifies_without_allocating() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
-    let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
+    let TestOutput { output, card, .. } = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
     let _output = output.with_notifier(notifier);
-    assert!(notified(&mut listener));
+    assert!(was_notified(&mut listener));
     let error = Error::new(ErrorKind::DeviceNotAvailable);
-    assert_no_alloc::assert_no_alloc(|| fake.error(error));
-    assert!(notified(&mut listener));
+    assert_no_alloc::assert_no_alloc(|| card.call_error(error));
+    assert!(was_notified(&mut listener));
 }
 
 #[test]
 #[should_panic(expected = "a notifier already")]
 fn a_second_notifier_panics() {
     let (notifiers, _tick) = Notifiers::new();
-    let Rig { output, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
+    let TestOutput { output, .. } = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
     let output = output.with_notifier(notifiers.notifier().0);
     let _ = output.with_notifier(notifiers.notifier().0);
 }
@@ -157,16 +195,22 @@ fn a_second_notifier_panics() {
 fn a_stream_is_closed_once_its_callbacks_are_gone_and_keeps_its_last_report() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
-    let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
+    let TestOutput { output, card, .. } = play(
+        ChannelMap::MONO,
+        ramp_signal(),
+        1,
+        SampleFormat::F32,
+        front_routing(),
+    );
     let output = output.with_notifier(notifier);
-    fake.error(Error::new(ErrorKind::DeviceNotAvailable));
-    assert!(notified(&mut listener));
+    card.call_error(Error::new(ErrorKind::DeviceNotAvailable));
+    assert!(was_notified(&mut listener));
     assert!(!output.is_closed());
-    fake.drop_callbacks();
-    assert!(notified(&mut listener), "closing notifies");
+    card.drop_callbacks();
+    assert!(was_notified(&mut listener), "closing notifies");
     assert!(output.is_closed());
     assert_eq!(
-        kind(output.next_event()),
+        loss_and_kind(output.next_event()),
         (true, DeviceErrorKind::NotAvailable)
     );
     assert!(output.next_event().is_none());

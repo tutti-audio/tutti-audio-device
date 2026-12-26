@@ -14,7 +14,7 @@ pub(crate) trait DeviceSample: cpal::SizedSample + Send + 'static {
     fn to_value(self) -> Self::Value;
 }
 
-macro_rules! same_type {
+macro_rules! impl_same_type {
     ($($t:ty),*) => {$(
         impl DeviceSample for $t {
             type Value = $t;
@@ -30,7 +30,7 @@ macro_rules! same_type {
     )*};
 }
 
-same_type!(i8, i16, i32, u8, u16, u32, f32, f64);
+impl_same_type!(i8, i16, i32, u8, u16, u32, f32, f64);
 
 // cpal's 24 bits are in an `i32`, tutti's in three bytes.
 impl DeviceSample for cpal::I24 {

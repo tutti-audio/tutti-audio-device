@@ -13,15 +13,15 @@ use tutti_graph::{Float, SampleRate, Samples};
 use web_time::Instant;
 
 /// The frames asked for at once, if the configuration does not say.
-const BUFFER: Samples = Samples::new(512);
+const DEFAULT_BUFFER_SIZE: Samples = Samples::new(512);
 
 /// The most values asked for at once, 11 seconds of stereo at 48 kHz. A device refuses a size like
 /// that.
-const MAX_BUFFER: usize = 1 << 20;
+const MAX_BUFFER_VALUES: usize = 1 << 20;
 
 /// The time that is made up for after the thread slept too long, or 8 buffers if they are longer.
 /// More is left out, as after the computer was asleep. A timer can be 16 ms late.
-const MAX_BEHIND: Duration = Duration::from_millis(100);
+const MAX_LATENESS: Duration = Duration::from_millis(100);
 
 /// A device that plays the graph in real time and throws the sound away.
 ///
@@ -71,7 +71,7 @@ impl OutputDevice for SilentDevice {
             channels: ChannelMap::STEREO,
             sample_rate: sample_rate.unwrap_or(SampleRate::HZ_48000),
             format: SampleFormat::F32,
-            buffer_size: Some(BUFFER),
+            buffer_size: Some(DEFAULT_BUFFER_SIZE),
         })
     }
 
@@ -81,22 +81,26 @@ impl OutputDevice for SilentDevice {
         mut callback: OutputCallback<F>,
         reporter: Reporter,
     ) -> Result<Box<dyn Stream>, DeviceError> {
-        let refused = || DeviceError::new(DeviceErrorKind::UnsupportedConfig);
-        let frames = config.buffer_size.unwrap_or(BUFFER).get().max(1);
+        let unsupported = || DeviceError::new(DeviceErrorKind::UnsupportedConfig);
+        let frames = config
+            .buffer_size
+            .unwrap_or(DEFAULT_BUFFER_SIZE)
+            .get()
+            .max(1);
         let channels = config.channels.channels().count();
-        if channels == 0 || frames.saturating_mul(channels) > MAX_BUFFER {
-            return Err(refused());
+        if channels == 0 || frames.saturating_mul(channels) > MAX_BUFFER_VALUES {
+            return Err(unsupported());
         }
         let period = Duration::try_from_secs_f64(frames as f64 / config.sample_rate.get())
-            .map_err(|_| refused())?;
-        let shared = Arc::new(Shared::default());
+            .map_err(|_| unsupported())?;
+        let playback = Arc::new(SharedPlayback::default());
         let start = Instant::now();
-        let on_thread = Arc::clone(&shared);
-        let run = move || {
+        let thread_playback = Arc::clone(&playback);
+        let render_loop = move || {
             // Dropped with the callback, when the stream closes.
             let _reporter = reporter;
             let mut buffer = vec![0.0_f32; frames * channels];
-            on_thread.run(period, || {
+            thread_playback.run_until_closed(period, || {
                 let now = start.elapsed();
                 let time = OutputTime {
                     called: now,
@@ -106,75 +110,75 @@ impl OutputDevice for SilentDevice {
             });
         };
         let thread = thread::Builder::new().name("silent device".into());
-        let thread = thread.spawn(run).map_err(|error| {
+        let thread = thread.spawn(render_loop).map_err(|error| {
             DeviceError::new(DeviceErrorKind::Other).with_message(error.to_string())
         })?;
         Ok(Box::new(SilentStream {
-            shared,
+            playback,
             start,
-            frames: Samples::new(frames),
+            buffer_size: Samples::new(frames),
             thread: Some(thread),
         }))
     }
 }
 
 #[derive(Default)]
-struct Shared {
-    state: Mutex<State>,
-    changed: Condvar,
+struct SharedPlayback {
+    state: Mutex<PlaybackState>,
+    state_changed: Condvar,
 }
 
 #[derive(Clone, Copy, Default)]
-struct State {
+struct PlaybackState {
     is_playing: bool,
     is_closed: bool,
 }
 
-impl Shared {
-    fn state(&self) -> MutexGuard<'_, State> {
+impl SharedPlayback {
+    fn lock_state(&self) -> MutexGuard<'_, PlaybackState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn update(&self, update: impl FnOnce(&mut State)) {
-        update(&mut self.state());
-        self.changed.notify_one();
+    fn update_state(&self, update: impl FnOnce(&mut PlaybackState)) {
+        update(&mut self.lock_state());
+        self.state_changed.notify_one();
     }
 
     /// Calls `render` once in each `period` while the stream plays, until it is closed.
-    fn run(&self, period: Duration, mut render: impl FnMut()) {
-        let mut next = None;
-        let mut state = self.state();
+    fn run_until_closed(&self, period: Duration, mut render: impl FnMut()) {
+        let mut next_time = None;
+        let mut state = self.lock_state();
         while !state.is_closed {
             if !state.is_playing {
-                next = None;
+                next_time = None;
                 state = self
-                    .changed
+                    .state_changed
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
                 continue;
             }
             let now = Instant::now();
-            let due = *next.get_or_insert(now);
-            if let Some(early) = due
+            let due_time = *next_time.get_or_insert(now);
+            if let Some(wait_time) = due_time
                 .checked_duration_since(now)
-                .filter(|early| !early.is_zero())
+                .filter(|wait_time| !wait_time.is_zero())
             {
-                let waited = self.changed.wait_timeout(state, early);
-                state = waited.unwrap_or_else(PoisonError::into_inner).0;
+                let wait_result = self.state_changed.wait_timeout(state, wait_time);
+                state = wait_result.unwrap_or_else(PoisonError::into_inner).0;
                 continue;
             }
-            next = Some(next_due(due, now, period));
+            next_time = Some(next_render_time(due_time, now, period));
             drop(state);
             render();
-            state = self.state();
+            state = self.lock_state();
         }
     }
 }
 
 /// Returns when to render after the time `due`, if it is `now` already.
-fn next_due(due: Instant, now: Instant, period: Duration) -> Instant {
-    let longest = MAX_BEHIND.max(period.saturating_mul(8));
-    if now.saturating_duration_since(due) > longest {
+fn next_render_time(due: Instant, now: Instant, period: Duration) -> Instant {
+    let max_lateness = MAX_LATENESS.max(period.saturating_mul(8));
+    if now.saturating_duration_since(due) > max_lateness {
         return now + period;
     }
     // From the time it was due, so that no lateness adds up.
@@ -182,20 +186,20 @@ fn next_due(due: Instant, now: Instant, period: Duration) -> Instant {
 }
 
 struct SilentStream {
-    shared: Arc<Shared>,
+    playback: Arc<SharedPlayback>,
     start: Instant,
-    frames: Samples,
+    buffer_size: Samples,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Stream for SilentStream {
     fn play(&self) -> Result<(), DeviceError> {
-        self.shared.update(|state| state.is_playing = true);
+        self.playback.update_state(|state| state.is_playing = true);
         Ok(())
     }
 
     fn pause(&self) -> Result<(), DeviceError> {
-        self.shared.update(|state| state.is_playing = false);
+        self.playback.update_state(|state| state.is_playing = false);
         Ok(())
     }
 
@@ -204,13 +208,13 @@ impl Stream for SilentStream {
     }
 
     fn buffer_size(&self) -> Option<Samples> {
-        Some(self.frames)
+        Some(self.buffer_size)
     }
 }
 
 impl Drop for SilentStream {
     fn drop(&mut self) {
-        self.shared.update(|state| state.is_closed = true);
+        self.playback.update_state(|state| state.is_closed = true);
         if let Some(thread) = self.thread.take() {
             // The graph's panics do not leave the callback, so there is nothing to pass on.
             let _ = thread.join();
@@ -224,7 +228,7 @@ mod tests {
     use crate::{Output, Routing};
     use tutti_graph::Graph;
 
-    fn output(config: StreamConfig) -> (Graph<f32>, Output<f32>) {
+    fn open_output(config: StreamConfig) -> (Graph<f32>, Output<f32>) {
         let rate = config.sample_rate;
         let parts = Graph::<f32>::builder().sample_rate(rate).build().unwrap();
         let output = Output::open(&SilentDevice, config, Routing::new(), parts.renderer).unwrap();
@@ -236,7 +240,7 @@ mod tests {
         let rate = SampleRate::HZ_96000;
         let config = SilentDevice.output_config(Some(rate)).unwrap();
         assert_eq!(config.sample_rate, rate);
-        let (_graph, output) = output(config);
+        let (_graph, output) = open_output(config);
         thread::sleep(Duration::from_millis(20));
         assert_eq!(output.status().callbacks, 0);
 
@@ -267,12 +271,15 @@ mod tests {
     fn lateness_does_not_add_up_and_a_long_sleep_is_left_out() {
         let ms = Duration::from_millis;
         let due = Instant::now();
-        assert_eq!(next_due(due, due + ms(3), ms(10)), due + ms(10));
+        assert_eq!(next_render_time(due, due + ms(3), ms(10)), due + ms(10));
         // A late timer is made up for, also with short buffers.
-        assert_eq!(next_due(due, due + ms(90), ms(1)), due + ms(1));
-        assert_eq!(next_due(due, due + ms(700), ms(100)), due + ms(100));
+        assert_eq!(next_render_time(due, due + ms(90), ms(1)), due + ms(1));
+        assert_eq!(next_render_time(due, due + ms(700), ms(100)), due + ms(100));
         let hour = ms(3_600_000);
-        assert_eq!(next_due(due, due + hour, ms(10)), due + hour + ms(10));
+        assert_eq!(
+            next_render_time(due, due + hour, ms(10)),
+            due + hour + ms(10)
+        );
     }
 
     #[test]
@@ -283,7 +290,7 @@ mod tests {
             ..config
         };
         // It is opened with its own size then, as a device is.
-        let (_graph, output) = output(huge);
+        let (_graph, output) = open_output(huge);
         output.play().unwrap();
         while output.status().callbacks == 0 {
             thread::sleep(Duration::from_millis(1));
@@ -303,7 +310,7 @@ mod tests {
             buffer_size: Some(Samples::new(100)),
             ..SilentDevice.output_config(None).unwrap()
         };
-        let (_graph, output) = output(config);
+        let (_graph, output) = open_output(config);
         output.play().unwrap();
         while output.status().callbacks == 0 {
             thread::sleep(Duration::from_millis(1));

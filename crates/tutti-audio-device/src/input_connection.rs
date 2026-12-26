@@ -1,7 +1,8 @@
 //! An inlet that is fed by whichever device there is.
 
 use crate::connection::{
-    self, Connection, DeviceStream, FoundDevice, OpenFailure, OpenResult, Shared, lock,
+    self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
+    lock_stream,
 };
 use crate::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, Input, InputDevice,
@@ -51,7 +52,7 @@ use web_time::Instant;
 /// }
 /// ```
 pub struct InputConnection<F: Float> {
-    connection: Connection<Input<F>>,
+    connection: DeviceConnection<Input<F>>,
 }
 
 impl<F: Float + rubato::Sample> InputConnection<F> {
@@ -69,17 +70,17 @@ impl<F: Float + rubato::Sample> InputConnection<F> {
         I: IntoIterator<Item = D>,
     {
         let find_devices = move || {
-            let found = |device: D| FoundDevice {
+            let to_found_device = |device: D| FoundDevice {
                 id: device.input_id(),
                 name: device.to_string(),
-                open: Box::new(move |writer, config: &ConnectionConfig| {
-                    open(&device, writer, config)
+                open_stream: Box::new(move |writer, config: &ConnectionConfig| {
+                    open_input(&device, writer, config)
                 }),
             };
-            find_devices().into_iter().map(found).collect()
+            find_devices().into_iter().map(to_found_device).collect()
         };
         Self {
-            connection: Connection::new(writer, config, Box::new(find_devices)),
+            connection: DeviceConnection::new(writer, config, Box::new(find_devices)),
         }
     }
 }
@@ -112,7 +113,7 @@ impl<F: Float> InputConnection<F> {
     where
         F: 'static,
     {
-        InputClock(Arc::clone(self.connection.shared()) as Arc<dyn ReadInput>)
+        InputClock(Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadInput>)
     }
 
     /// Changes the configuration, and opens the device again with it if it has to, at the calls of
@@ -147,44 +148,44 @@ impl<F: Float> fmt::Debug for InputConnection<F> {
 }
 
 /// Opens `device` for all channels of the inlet.
-fn open<F: Float + rubato::Sample>(
+fn open_input<F: Float + rubato::Sample>(
     device: &impl InputDevice,
     writer: InletWriter<F>,
     config: &ConnectionConfig,
 ) -> OpenResult<Input<F>> {
-    let graph = writer.sample_rate();
-    let inlet = writer.map().channels();
-    let chosen = device
-        .input_config(Some(graph))
+    let graph_rate = writer.sample_rate();
+    let inlet_channels = writer.map().channels();
+    let settings = device
+        .input_config(Some(graph_rate))
         .map_err(ConnectionError::from)
-        .and_then(|mut stream| {
-            config.check_rate(&stream, graph)?;
-            config.set_buffer_size(&mut stream, graph);
-            let count = stream.channels.channels();
+        .and_then(|mut stream_config| {
+            config.check_sample_rate(&stream_config, graph_rate)?;
+            config.set_buffer_size(&mut stream_config, graph_rate);
+            let device_count = stream_config.channels.channels();
             let channels = match &config.channels {
                 Some(chosen) => {
-                    connection::ensure_channels(&mut stream, chosen);
+                    connection::ensure_channels(&mut stream_config, chosen);
                     chosen.clone()
                 }
-                None if count.count() == 1 => vec![0; inlet.count()],
-                None => (0..u16::from(count.min(inlet))).collect(),
+                None if device_count.count() == 1 => vec![0; inlet_channels.count()],
+                None => (0..u16::from(device_count.min(inlet_channels))).collect(),
             };
-            if channels.len() != inlet.count() {
+            if channels.len() != inlet_channels.count() {
                 return Err(ConnectionError::Channels {
-                    device: connection::channel_count(&channels),
-                    graph: inlet,
+                    device: connection::to_channel_count(&channels),
+                    graph: inlet_channels,
                 });
             }
-            Ok((stream, channels))
+            Ok((stream_config, channels))
         });
-    let (stream, channels) = match chosen {
-        Ok(chosen) => chosen,
+    let (stream_config, channels) = match settings {
+        Ok(settings) => settings,
         Err(error) => return Err(OpenFailure::new(error, writer)),
     };
-    match Input::open_resampled(device, stream, &channels, writer) {
+    match Input::open_resampled(device, stream_config, &channels, writer) {
         Ok(input) => {
-            let stream = input.config();
-            Ok((input, stream))
+            let opened_config = input.config();
+            Ok((input, opened_config))
         }
         Err(refused) => {
             let error = connection::to_connection_error(refused.kind());
@@ -212,7 +213,7 @@ impl<F: Float> DeviceStream for Input<F> {
         Self::next_event(self)
     }
 
-    fn callbacks(&self) -> u64 {
+    fn callback_count(&self) -> u64 {
         self.status().callbacks
     }
 
@@ -233,9 +234,9 @@ trait ReadInput: Send + Sync {
     fn status(&self) -> Option<InputStatus>;
 }
 
-impl<F: Float> ReadInput for Mutex<Shared<Input<F>>> {
+impl<F: Float> ReadInput for Mutex<SharedStream<Input<F>>> {
     fn status(&self) -> Option<InputStatus> {
-        lock(self).stream.as_ref().map(Input::status)
+        lock_stream(self).stream.as_ref().map(Input::status)
     }
 }
 

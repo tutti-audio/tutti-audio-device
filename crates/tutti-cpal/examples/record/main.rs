@@ -14,7 +14,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::thread;
 use std::time::Duration;
-use take::{Recorder, Side};
+use take::{DeviceSetup, Recorder};
 use tutti_cpal::Device;
 use tutti_cpal::tutti_audio_device::web_time::Instant;
 use tutti_cpal::tutti_audio_device::{InputDevice, OutputDevice};
@@ -23,12 +23,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let monitor = std::env::args().any(|argument| argument == "--monitor");
     let microphone = Device::default_input().ok_or("no input device")?;
     let speakers = Device::default_output().ok_or("no output device")?;
-    let output = Side {
+    let output = DeviceSetup {
         device: &speakers,
         config: speakers.output_config(None)?,
     };
     // One nominal rate for both; the following inlet takes up the difference of their clocks.
-    let input = Side {
+    let input = DeviceSetup {
         device: &microphone,
         config: microphone.input_config(Some(output.config.sample_rate))?,
     };

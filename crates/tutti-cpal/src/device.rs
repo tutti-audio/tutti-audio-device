@@ -1,6 +1,6 @@
 //! A device of cpal as one that `tutti-audio-device` plays on and records from.
 
-use crate::error::device_error;
+use crate::error::to_device_error;
 use crate::format::{self, DeviceSample, FormatVisitor, visit_format};
 use crate::list;
 use crate::speakers::channel_map;
@@ -40,7 +40,7 @@ pub struct Device {
     /// Read when the device is made, because the answer of some devices changes later.
     id: Option<DeviceId>,
     /// The same device with ALSA's conversion of formats, for when `device` has none to use.
-    converting: Option<cpal::Device>,
+    converting_device: Option<cpal::Device>,
 }
 
 impl Device {
@@ -69,14 +69,18 @@ impl Device {
         Self {
             device,
             id,
-            converting: None,
+            converting_device: None,
         }
     }
 
-    /// Creates a device that is opened as `converting` where cpal has no name for its formats.
-    pub(crate) fn with_conversion(device: cpal::Device, converting: Option<cpal::Device>) -> Self {
+    /// Creates a device that is opened as `converting_device` where cpal has no name for its
+    /// formats.
+    pub(crate) fn with_conversion(
+        device: cpal::Device,
+        converting_device: Option<cpal::Device>,
+    ) -> Self {
         Self {
-            converting,
+            converting_device,
             ..Self::new(device)
         }
     }
@@ -102,12 +106,13 @@ impl Device {
         &self.device
     }
 
-    /// Returns the id of the device, to save it, or `None` if the device was gone when this was made.
+    /// Returns the id of the device, to save it, or `None` if the device was gone when this was
+    /// made.
     ///
     /// It never changes, also when this is the default device and the user chooses another default.
     ///
-    /// The id of an ALSA card has the name of the card, and not its number, which can be another one
-    /// after a restart. Of two cards of the same kind, which one is which can still change.
+    /// The id of an ALSA card has the name of the card, and not its number, which can be another
+    /// one after a restart. Of two cards of the same kind, which one is which can still change.
     ///
     /// [`output`](Self::output) has an example.
     #[must_use]
@@ -116,22 +121,22 @@ impl Device {
     }
 
     /// Returns the device of cpal to play on.
-    pub(crate) fn for_output(&self) -> &cpal::Device {
-        self.or_converting(|| self.device.supported_output_configs())
+    pub(crate) fn cpal_output_device(&self) -> &cpal::Device {
+        self.device_or_converting(|| self.device.supported_output_configs())
     }
 
     /// Returns the device of cpal to record from.
-    pub(crate) fn for_input(&self) -> &cpal::Device {
-        self.or_converting(|| self.device.supported_input_configs())
+    pub(crate) fn cpal_input_device(&self) -> &cpal::Device {
+        self.device_or_converting(|| self.device.supported_input_configs())
     }
 
-    fn or_converting<C: Iterator<Item = SupportedStreamConfigRange>>(
+    fn device_or_converting<C: Iterator<Item = SupportedStreamConfigRange>>(
         &self,
         configs: impl FnOnce() -> Result<C, cpal::Error>,
     ) -> &cpal::Device {
-        let converting = self.converting.as_ref();
-        let converting = converting.filter(|_| has_no_format(configs()));
-        converting.unwrap_or(&self.device)
+        let converting_device = self.converting_device.as_ref();
+        let converting_device = converting_device.filter(|_| has_no_format(configs()));
+        converting_device.unwrap_or(&self.device)
     }
 
     /// Returns the settings that stand for one of the device's configurations of cpal, with a
@@ -198,10 +203,10 @@ impl OutputDevice for Device {
     }
 
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
-        let device = self.for_output();
-        let default = device.default_output_config().map_err(device_error)?;
-        choose(self.host(), default, sample_rate, || {
-            let configs = device.supported_output_configs().map_err(device_error)?;
+        let device = self.cpal_output_device();
+        let default = device.default_output_config().map_err(to_device_error)?;
+        choose_config(self.host(), default, sample_rate, || {
+            let configs = device.supported_output_configs().map_err(to_device_error)?;
             Ok(configs.collect())
         })
     }
@@ -212,15 +217,15 @@ impl OutputDevice for Device {
         callback: OutputCallback<F>,
         reporter: Reporter,
     ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError> {
-        let device = self.for_output();
+        let device = self.cpal_output_device();
         let configs = || device.supported_output_configs().map(Iterator::collect);
         let build = BuildOutput {
             device,
-            config: to_cpal(&config, configs)?,
+            config: to_cpal_config(&config, configs)?,
             callback,
             reporter,
         };
-        open(config, build)
+        open_stream(config, build)
     }
 }
 
@@ -230,10 +235,10 @@ impl InputDevice for Device {
     }
 
     fn input_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
-        let device = self.for_input();
-        let default = device.default_input_config().map_err(device_error)?;
-        choose(self.host(), default, sample_rate, || {
-            let configs = device.supported_input_configs().map_err(device_error)?;
+        let device = self.cpal_input_device();
+        let default = device.default_input_config().map_err(to_device_error)?;
+        choose_config(self.host(), default, sample_rate, || {
+            let configs = device.supported_input_configs().map_err(to_device_error)?;
             Ok(configs.collect())
         })
     }
@@ -244,15 +249,15 @@ impl InputDevice for Device {
         callback: InputCallback<F>,
         reporter: Reporter,
     ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError> {
-        let device = self.for_input();
+        let device = self.cpal_input_device();
         let configs = || device.supported_input_configs().map(Iterator::collect);
         let build = BuildInput {
             device,
-            config: to_cpal(&config, configs)?,
+            config: to_cpal_config(&config, configs)?,
             callback,
             reporter,
         };
-        open(config, build)
+        open_stream(config, build)
     }
 }
 
@@ -282,7 +287,7 @@ fn has_no_format(
 }
 
 /// Returns the configuration closest to `default`, at `sample_rate` if there is one.
-fn choose(
+fn choose_config(
     host: Option<HostId>,
     default: SupportedStreamConfig,
     sample_rate: Option<SampleRate>,
@@ -347,7 +352,7 @@ fn stream_config(
 }
 
 /// Returns `config` for cpal, with the closest buffer size among `configs`.
-fn to_cpal(
+fn to_cpal_config(
     config: &StreamConfig,
     configs: impl FnOnce() -> Result<Vec<SupportedStreamConfigRange>, cpal::Error>,
 ) -> Result<cpal::StreamConfig, DeviceError> {
@@ -384,7 +389,7 @@ fn to_cpal(
 }
 
 /// Opens the stream that `build` makes for the format of `config`.
-fn open<B>(
+fn open_stream<B>(
     config: StreamConfig,
     build: B,
 ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError>
@@ -393,23 +398,23 @@ where
 {
     let stream = visit_format(config.format, build)
         .ok_or_else(|| DeviceError::new(DeviceErrorKind::UnsupportedConfig))?;
-    Ok(Box::new(Stream(stream.map_err(device_error)?)))
+    Ok(Box::new(CpalStream(stream.map_err(to_device_error)?)))
 }
 
 /// An open stream of cpal.
-struct Stream(cpal::Stream);
+struct CpalStream(cpal::Stream);
 
-impl tutti_audio_device::Stream for Stream {
+impl tutti_audio_device::Stream for CpalStream {
     fn play(&self) -> Result<(), DeviceError> {
-        self.0.play().map_err(device_error)
+        self.0.play().map_err(to_device_error)
     }
 
     fn pause(&self) -> Result<(), DeviceError> {
-        self.0.pause().map_err(device_error)
+        self.0.pause().map_err(to_device_error)
     }
 
     fn now(&self) -> Duration {
-        since_start(self.0.now())
+        to_duration(self.0.now())
     }
 
     fn buffer_size(&self) -> Option<Samples> {
@@ -419,15 +424,15 @@ impl tutti_audio_device::Stream for Stream {
 }
 
 /// Returns a time of a stream's clock as the time since the clock's start.
-fn since_start(instant: cpal::StreamInstant) -> Duration {
+fn to_duration(instant: cpal::StreamInstant) -> Duration {
     Duration::from_nanos(u64::try_from(instant.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// Gives what cpal reports to `reporter`.
-fn report(reporter: Reporter) -> impl FnMut(cpal::Error) + Send + 'static {
+fn error_callback(reporter: Reporter) -> impl FnMut(cpal::Error) + Send + 'static {
     move |error| match error.kind() {
         cpal::ErrorKind::Xrun => reporter.dropout(),
-        _ => reporter.error(device_error(error)),
+        _ => reporter.error(to_device_error(error)),
     }
 }
 
@@ -449,12 +454,12 @@ impl<F: Float> FormatVisitor for BuildOutput<'_, F> {
             move |data: &mut [D], info: &cpal::OutputCallbackInfo| {
                 let at = info.timestamp();
                 let time = OutputTime {
-                    called: since_start(at.callback),
-                    heard: since_start(at.playback),
+                    called: to_duration(at.callback),
+                    heard: to_duration(at.playback),
                 };
                 callback.render(data, time, D::from_value);
             },
-            report(self.reporter),
+            error_callback(self.reporter),
             None,
         )
     }
@@ -478,12 +483,12 @@ impl<F: Float> FormatVisitor for BuildInput<'_, F> {
             move |data: &[D], info: &cpal::InputCallbackInfo| {
                 let at = info.timestamp();
                 let time = InputTime {
-                    called: since_start(at.callback),
-                    recorded: since_start(at.capture),
+                    called: to_duration(at.callback),
+                    recorded: to_duration(at.capture),
                 };
                 callback.capture(data, time, D::to_value);
             },
-            report(self.reporter),
+            error_callback(self.reporter),
             None,
         )
     }

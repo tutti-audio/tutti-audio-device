@@ -1,7 +1,7 @@
 //! Conversion from the graph's sample rate to the device's, and the other way round.
 
-use crate::fade::{Ramp, apply_fade};
-use crate::routing::Connection;
+use crate::fade::{CallbackFade, apply_fade};
+use crate::routing::ChannelConnection;
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{
     Async, FixedAsync, Indexing, Resampler as _, Resizable, SincInterpolationParameters,
@@ -11,73 +11,73 @@ use std::time::Duration;
 use tutti_graph::{Float, NodeKey, SampleRate};
 
 /// The most device frames converted at once.
-pub(crate) const MAX_FRAMES: usize = 1024;
+pub(crate) const MAX_DEVICE_FRAMES: usize = 1024;
 
 /// The length of the filter, in frames of the lower rate.
 const FILTER_LEN: usize = 256;
 
 /// The most frames of the graph for one of the device. The filter is as many times longer, and so
 /// are the buffers.
-const MAX_STEP: f64 = 64.0;
+const MAX_RATE_RATIO: f64 = 64.0;
 
 /// The silent frames in front of the graph's first one.
 ///
 /// Two make the frames that the graph has rendered for the device's enough for the filter. The
 /// third is for the filter's position, a float whose rounding adds up: by a few thousandths of a
 /// frame in a day.
-const MARGIN: usize = 3;
+const MARGIN_FRAMES: usize = 3;
 
-/// The number of graph frames for each number of device frames, in whole numbers, so that it does
+/// The number of source frames for each number of target frames, in whole numbers, so that it does
 /// not drift however long the stream plays.
 #[derive(Clone, Copy, Debug)]
-struct Steps {
-    graph: u64,
-    device: u64,
-    /// The part of a graph frame that the device is ahead, in `device`ths.
+struct FrameRatio {
+    source: u64,
+    target: u64,
+    /// The part of a source frame that the target is ahead, in `target`ths.
     ahead: u64,
 }
 
-impl Steps {
+impl FrameRatio {
     /// Returns `None` if a rate is not a whole number of hertz.
-    fn new(graph: SampleRate, device: SampleRate) -> Option<Self> {
+    fn new(source: SampleRate, target: SampleRate) -> Option<Self> {
         // A rate is above zero, so a whole one is at least 1.
-        let whole = |rate: SampleRate| {
+        let to_whole_hertz = |rate: SampleRate| {
             let hertz = rate.get();
             (hertz.fract() == 0.0 && hertz <= f64::from(u32::MAX)).then_some(hertz as u64)
         };
         Some(Self {
-            graph: whole(graph)?,
-            device: whole(device)?,
+            source: to_whole_hertz(source)?,
+            target: to_whole_hertz(target)?,
             ahead: 0,
         })
     }
 
-    /// The graph frames for the next `frames` of the device.
-    fn frames(self, frames: usize) -> usize {
-        ((self.ahead + frames as u64 * self.graph) / self.device) as usize
+    /// The source frames for the next `frames` of the target.
+    fn source_frames(self, frames: usize) -> usize {
+        ((self.ahead + frames as u64 * self.source) / self.target) as usize
     }
 
-    /// The most device frames that `frames` of the graph are enough for.
-    fn frames_from(self, frames: usize) -> usize {
+    /// The most target frames that `frames` of the source are enough for.
+    fn target_frames_from(self, frames: usize) -> usize {
         // The largest number whose `frames` are not more.
-        (((frames as u64 + 1) * self.device - 1 - self.ahead) / self.graph) as usize
+        (((frames as u64 + 1) * self.target - 1 - self.ahead) / self.source) as usize
     }
 
-    /// The most graph frames that `frames` of the device can take.
-    fn max_frames(self, frames: usize) -> usize {
-        (frames as u64 * self.graph).div_ceil(self.device) as usize
+    /// The most source frames that `frames` of the target can take.
+    fn max_source_frames(self, frames: usize) -> usize {
+        (frames as u64 * self.source).div_ceil(self.target) as usize
     }
 
     fn advance(&mut self, frames: usize) {
-        self.ahead = (self.ahead + frames as u64 * self.graph) % self.device;
+        self.ahead = (self.ahead + frames as u64 * self.source) % self.target;
     }
 }
 
 /// Converts the channels of the graph that play on the device.
 pub(crate) struct Resampler<F: Float> {
     filter: Box<dyn Filter<F>>,
-    steps: Steps,
-    rate: SampleRate,
+    frame_ratio: FrameRatio,
+    graph_rate: SampleRate,
     /// The frames of the graph by which the output is late.
     delay: f64,
     /// The channels of the graph's outputs, each once.
@@ -85,117 +85,119 @@ pub(crate) struct Resampler<F: Float> {
     /// The graph's frames of each source.
     input: Vec<Vec<F>>,
     /// The frames in `input` that the filter has not taken yet.
-    waiting: usize,
+    waiting_frames: usize,
     /// The device's frames of each source.
     output: Vec<Vec<F>>,
     /// The frames in `output`.
-    frames: usize,
+    output_frames: usize,
 }
 
 impl<F: Float> Resampler<F> {
     /// Returns `None` if a rate is not a whole number of hertz, or if the graph's is more
-    /// than [`MAX_STEP`] times the device's.
+    /// than [`MAX_RATE_RATIO`] times the device's.
     pub(crate) fn new(
         graph: SampleRate,
         device: SampleRate,
-        connections: &[Connection],
+        connections: &[ChannelConnection],
     ) -> Option<Self>
     where
         F: rubato::Sample,
     {
-        let steps = Steps::new(graph, device)?;
-        let step = graph.get() / device.get();
-        if step > MAX_STEP {
+        let frame_ratio = FrameRatio::new(graph, device)?;
+        let rate_ratio = graph.get() / device.get();
+        if rate_ratio > MAX_RATE_RATIO {
             return None;
         }
         let mut sources = Vec::new();
         for connection in connections {
-            let source = (connection.key, connection.from);
+            let source = (connection.key, connection.graph_channel);
             if !sources.contains(&source) {
                 sources.push(source);
             }
         }
-        let (filter, delay) = new_filter(step, MAX_FRAMES, sources.len().max(1))?;
-        let channel = |frames| vec![vec![F::SILENCE; frames]; sources.len().max(1)];
+        let (filter, delay) = new_filter(rate_ratio, MAX_DEVICE_FRAMES, sources.len().max(1))?;
+        let silent_channels = |frames| vec![vec![F::SILENCE; frames]; sources.len().max(1)];
         Some(Self {
             filter,
-            steps,
-            rate: graph,
+            frame_ratio,
+            graph_rate: graph,
             delay,
-            input: channel(MARGIN + steps.max_frames(MAX_FRAMES)),
-            waiting: MARGIN,
-            output: channel(MAX_FRAMES),
-            frames: 0,
+            input: silent_channels(
+                MARGIN_FRAMES + frame_ratio.max_source_frames(MAX_DEVICE_FRAMES),
+            ),
+            waiting_frames: MARGIN_FRAMES,
+            output: silent_channels(MAX_DEVICE_FRAMES),
+            output_frames: 0,
             sources,
         })
     }
 
     /// The graph frames for the next `frames` of the device.
-    pub(crate) fn frames(&self, frames: usize) -> usize {
-        self.steps.frames(frames)
+    pub(crate) fn graph_frames(&self, frames: usize) -> usize {
+        self.frame_ratio.source_frames(frames)
     }
 
     /// The most graph frames that `frames` of the device can take.
-    pub(crate) fn max_frames(&self, frames: usize) -> usize {
-        self.steps.max_frames(frames)
+    pub(crate) fn max_graph_frames(&self, frames: usize) -> usize {
+        self.frame_ratio.max_source_frames(frames)
     }
 
     /// How long after the device's next frame the graph's next frame is heard.
     pub(crate) fn delay(&self) -> Duration {
-        let ahead = self.steps.ahead as f64 / self.steps.device as f64;
-        Duration::from_secs_f64((self.delay - ahead) / self.rate.get())
+        let ahead = self.frame_ratio.ahead as f64 / self.frame_ratio.target as f64;
+        Duration::from_secs_f64((self.delay - ahead) / self.graph_rate.get())
     }
 
     /// Gives `render` the channels to fill with the graph's next frames, which are silent, and
-    /// converts them to the next `frames` of the device, at most [`MAX_FRAMES`].
+    /// converts them to the next `frames` of the device, at most [`MAX_DEVICE_FRAMES`].
     pub(crate) fn process(
         &mut self,
         frames: usize,
-        render: impl FnOnce(usize, &mut Channels<'_, F>),
+        render: impl FnOnce(usize, &mut SourceChannels<'_, F>),
     ) {
-        self.frames = frames;
+        self.output_frames = frames;
         if frames == 0 {
             return;
         }
-        let new = self.steps.frames(frames);
-        self.steps.advance(frames);
-        let end = self.waiting + new;
+        let new_frames = self.frame_ratio.source_frames(frames);
+        self.frame_ratio.advance(frames);
+        let end = self.waiting_frames + new_frames;
         for channel in &mut self.input {
-            channel[self.waiting..end].fill(F::SILENCE);
+            channel[self.waiting_frames..end].fill(F::SILENCE);
         }
-        if new > 0 {
-            let mut channels = Channels {
+        if new_frames > 0 {
+            let mut channels = SourceChannels {
                 sources: &self.sources,
                 input: &mut self.input,
-                start: self.waiting,
+                start: self.waiting_frames,
             };
-            render(new, &mut channels);
+            render(new_frames, &mut channels);
         }
-        let taken = self
+        let taken_frames = self
             .filter
             .process(&self.input, end, &mut self.output, frames);
         for channel in &mut self.input {
-            channel.copy_within(taken..end, 0);
+            channel.copy_within(taken_frames..end, 0);
         }
-        self.waiting = end - taken;
+        self.waiting_frames = end - taken_frames;
     }
 
     /// The device's frames of the source of `connection`, from the last [`process`](Self::process).
-    pub(crate) fn output(&self, connection: &Connection) -> &[F] {
-        let source = (connection.key, connection.from);
+    pub(crate) fn channel_output(&self, connection: &ChannelConnection) -> &[F] {
+        let source = (connection.key, connection.graph_channel);
         let index = self.sources.iter().position(|other| *other == source);
-        index.map_or(&[], |index| &self.output[index][..self.frames])
+        index.map_or(&[], |index| &self.output[index][..self.output_frames])
     }
 }
 
 /// The channels that the graph's next frames are written to.
-pub(crate) struct Channels<'a, F> {
+pub(crate) struct SourceChannels<'a, F> {
     sources: &'a [(NodeKey, usize)],
     input: &'a mut [Vec<F>],
     start: usize,
 }
 
-impl<F: Float> Channels<'_, F> {
+impl<F: Float> SourceChannels<'_, F> {
     /// Copies `values`, which start at frame `offset`, if they are those of a source.
     ///
     /// If they are faded, `fade` is the fade of the callback and the frame of it that they start
@@ -206,7 +208,7 @@ impl<F: Float> Channels<'_, F> {
         channel: usize,
         offset: usize,
         values: &[F],
-        fade: Option<(Ramp, usize)>,
+        fade: Option<(CallbackFade, usize)>,
     ) {
         let source = (key, channel);
         if let Some(index) = self.sources.iter().position(|other| *other == source) {
@@ -221,7 +223,7 @@ impl<F: Float> Channels<'_, F> {
 }
 
 /// The most frames of the device that an [`InputResampler`] takes at once.
-pub(crate) const MAX_INPUT: usize = 256;
+pub(crate) const MAX_INPUT_FRAMES: usize = 256;
 
 /// Converts what a device records to the sample rate of an inlet.
 ///
@@ -229,107 +231,111 @@ pub(crate) const MAX_INPUT: usize = 256;
 /// the next ones.
 pub(crate) struct InputResampler<F> {
     filter: Box<dyn Filter<F>>,
-    /// The device's frames for those of the inlet: here the device is where the sound comes from.
-    steps: Steps,
+    /// The device's frames for those of the inlet: here the device is the source.
+    frame_ratio: FrameRatio,
     /// The device's.
-    rate: SampleRate,
+    device_rate: SampleRate,
     /// The frames of the device by which the output is late.
     delay: f64,
     /// The device's frames of each channel of the inlet.
     input: Vec<Vec<F>>,
     /// The frames in `input` that the filter has not taken yet.
-    waiting: usize,
+    waiting_frames: usize,
     /// The frames after those that no frame of the inlet needed so far.
-    left: usize,
+    left_frames: usize,
     /// The inlet's frames of each channel.
     output: Vec<Vec<F>>,
 }
 
 impl<F: Float> InputResampler<F> {
     /// Returns `None` if a rate is not a whole number of hertz, or if one is more than
-    /// [`MAX_STEP`] times the other.
+    /// [`MAX_RATE_RATIO`] times the other.
     pub(crate) fn new(device: SampleRate, inlet: SampleRate, channels: usize) -> Option<Self>
     where
         F: rubato::Sample,
     {
-        let steps = Steps::new(device, inlet)?;
-        let step = device.get() / inlet.get();
-        if !(1.0 / MAX_STEP..=MAX_STEP).contains(&step) {
+        let frame_ratio = FrameRatio::new(device, inlet)?;
+        let rate_ratio = device.get() / inlet.get();
+        if !(1.0 / MAX_RATE_RATIO..=MAX_RATE_RATIO).contains(&rate_ratio) {
             return None;
         }
-        let max_left = MAX_STEP as usize;
+        let max_left = MAX_RATE_RATIO as usize;
         // One more for a frame of the inlet that the frames before were not enough for.
-        let max_output = ((MAX_INPUT + max_left) as f64 / step).ceil() as usize + 1;
-        let (filter, delay) = new_filter(step, max_output, channels.max(1))?;
-        let channel = |frames| vec![vec![F::SILENCE; frames]; channels.max(1)];
+        let max_output = ((MAX_INPUT_FRAMES + max_left) as f64 / rate_ratio).ceil() as usize + 1;
+        let (filter, delay) = new_filter(rate_ratio, max_output, channels.max(1))?;
+        let silent_channels = |frames| vec![vec![F::SILENCE; frames]; channels.max(1)];
         Some(Self {
             filter,
-            steps,
-            rate: device,
+            frame_ratio,
+            device_rate: device,
             delay,
             // The filter may take one frame less than the steps say, and catches up later.
-            input: channel(MARGIN + 1 + max_left + MAX_INPUT),
-            waiting: MARGIN,
-            left: 0,
-            output: channel(max_output),
+            input: silent_channels(MARGIN_FRAMES + 1 + max_left + MAX_INPUT_FRAMES),
+            waiting_frames: MARGIN_FRAMES,
+            left_frames: 0,
+            output: silent_channels(max_output),
         })
     }
 
     /// The inlet's frames that the next `frames` of the device give.
-    pub(crate) fn frames(&self, frames: usize) -> usize {
+    pub(crate) fn inlet_frames(&self, frames: usize) -> usize {
         if frames == 0 {
             return 0;
         }
-        self.steps.frames_from(self.left + frames)
+        self.frame_ratio
+            .target_frames_from(self.left_frames + frames)
     }
 
     /// How long before the device's next frame the inlet's next frame was recorded.
     pub(crate) fn delay(&self) -> Duration {
-        let ahead = self.steps.ahead as f64 / self.steps.device as f64;
-        Duration::from_secs_f64((self.left as f64 + self.delay - ahead) / self.rate.get())
+        let ahead = self.frame_ratio.ahead as f64 / self.frame_ratio.target as f64;
+        Duration::from_secs_f64(
+            (self.left_frames as f64 + self.delay - ahead) / self.device_rate.get(),
+        )
     }
 
-    /// Converts the next `frames` of the device, at most [`MAX_INPUT`], which `record` writes to
-    /// the slice it gets for each channel. Returns the inlet's frames of each channel, and how many
-    /// they are.
+    /// Converts the next `frames` of the device, at most [`MAX_INPUT_FRAMES`], which `record`
+    /// writes to the slice it gets for each channel. Returns the inlet's frames of each channel,
+    /// and how many they are.
     pub(crate) fn process(
         &mut self,
         frames: usize,
         mut record: impl FnMut(usize, &mut [F]),
     ) -> (&[Vec<F>], usize) {
-        let start = self.waiting + self.left;
+        let start = self.waiting_frames + self.left_frames;
         let end = start + frames;
         for (index, channel) in self.input.iter_mut().enumerate() {
             record(index, &mut channel[start..end]);
         }
-        let count = self.frames(frames);
-        let used = self.waiting + self.steps.frames(count);
-        self.left = end - used;
+        let count = self.inlet_frames(frames);
+        let used_frames = self.waiting_frames + self.frame_ratio.source_frames(count);
+        self.left_frames = end - used_frames;
         if count > 0 {
-            self.steps.advance(count);
-            let taken = self
-                .filter
-                .process(&self.input, used, &mut self.output, count);
+            self.frame_ratio.advance(count);
+            let taken_frames =
+                self.filter
+                    .process(&self.input, used_frames, &mut self.output, count);
             for channel in &mut self.input {
-                channel.copy_within(taken..end, 0);
+                channel.copy_within(taken_frames..end, 0);
             }
-            self.waiting = used - taken;
+            self.waiting_frames = used_frames - taken_frames;
         }
         (&self.output, count)
     }
 }
 
-/// Creates a filter that gives up to `max_output` frames, each `step` frames after the one before,
-/// and the frames by which they are late, with [`MARGIN`] in front.
+/// Creates a filter that gives up to `max_output` frames, each `rate_ratio` frames after the one
+/// before, and the frames by which they are late, with [`MARGIN_FRAMES`] in front.
 fn new_filter<F: Float + rubato::Sample>(
-    step: f64,
+    rate_ratio: f64,
     max_output: usize,
     channels: usize,
 ) -> Option<(Box<dyn Filter<F>>, f64)> {
     // `rubato` rounds the length up to a multiple of 8 too.
-    let filter_len = ((FILTER_LEN as f64 * step.max(1.0)).ceil() as usize).next_multiple_of(8);
+    let filter_len =
+        ((FILTER_LEN as f64 * rate_ratio.max(1.0)).ceil() as usize).next_multiple_of(8);
     let filter = Async::<F>::new_sinc(
-        1.0 / step,
+        1.0 / rate_ratio,
         1.0,
         &SincInterpolationParameters::new(filter_len, WindowFunction::BlackmanHarris2),
         max_output,
@@ -338,7 +344,10 @@ fn new_filter<F: Float + rubato::Sample>(
     )
     .ok()?;
     // The filter is centred on its middle, and its first value is one step in.
-    Some((Box::new(filter), (filter_len / 2 + MARGIN) as f64 - step))
+    Some((
+        Box::new(filter),
+        (filter_len / 2 + MARGIN_FRAMES) as f64 - rate_ratio,
+    ))
 }
 
 /// The filter, without `rubato`'s bound on the float, so that a stream that converts nothing does
@@ -388,10 +397,10 @@ mod tests {
     /// for it from the start.
     #[test]
     fn a_frame_is_always_left_over() {
-        let connections = [Connection {
+        let connections = [ChannelConnection {
             key: NodeKey::new(1),
-            from: 0,
-            to: 0,
+            graph_channel: 0,
+            device_channel: 0,
         }];
         for device in [8_000, 44_100, 47_999, 48_001, 96_000, 384_001] {
             let graph = SampleRate::HZ_48000;
@@ -399,7 +408,7 @@ mod tests {
             let mut resampler = Resampler::<f32>::new(graph, rate, &connections).unwrap();
             for frames in [1, 480, 7, 1_024, 64].into_iter().cycle().take(100) {
                 resampler.process(frames, |_, _| {});
-                assert!(resampler.waiting >= 1, "at {device} Hz");
+                assert!(resampler.waiting_frames >= 1, "at {device} Hz");
             }
         }
     }
@@ -413,10 +422,10 @@ mod tests {
             let mut resampler = InputResampler::<f32>::new(rate, inlet, 1).unwrap();
             let (mut taken, mut given) = (0, 0);
             for frames in [1, 256, 7, 255, 64].into_iter().cycle().take(50) {
-                let expected = resampler.frames(frames);
+                let expected = resampler.inlet_frames(frames);
                 let (_, count) = resampler.process(frames, |_, _| {});
                 assert_eq!(count, expected);
-                assert!(resampler.waiting >= 1, "at {device} Hz");
+                assert!(resampler.waiting_frames >= 1, "at {device} Hz");
                 (taken, given) = (taken + frames as u64, given + count as u64);
                 // Every frame of the inlet that there can be, and none before its time.
                 let exact = |frames: u64| frames * u64::from(device) / 48_000;

@@ -1,10 +1,10 @@
 //! A device feeding an inlet of the graph.
 
-use crate::callback_state::{self, CallbackState, CallbackStateSlot};
-use crate::events::{self, Events, Reporter};
-use crate::guard::Guard;
-use crate::output::with_buffer_size;
-use crate::resampler::{InputResampler, MAX_INPUT};
+use crate::callback_state::{self, CallbackStateReceiver, CallbackStateSender};
+use crate::events::{self, EventReceiver, Reporter};
+use crate::output::open_with_buffer_size;
+use crate::panic_catcher::PanicCatcher;
+use crate::resampler::{InputResampler, MAX_INPUT_FRAMES};
 use crate::status::{self, InputCounts, InputStatus, InputStatusWriter, StatusReader};
 use crate::{
     DeviceError, DeviceErrorKind, Event, InputDevice, OpenError, OpenErrorKind, StopError, Stream,
@@ -19,7 +19,7 @@ use tutti_rt_scope::RealtimeScope;
 use web_time::Instant;
 
 /// Makes the conversion from the rate of the device to that of the inlet, for its channels.
-type NewResampler<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResampler<F>>;
+type ResamplerConstructor<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResampler<F>>;
 
 /// A device, such as a microphone or a line input, feeding sound into an audio graph.
 ///
@@ -85,11 +85,11 @@ type NewResampler<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResample
 pub struct Input<F: Float> {
     // First: the stream's callback goes before the channels it sends through.
     stream: Box<dyn Stream>,
-    callback_state: CallbackState<Capture<F>>,
+    state_sender: CallbackStateSender<CaptureState<F>>,
     status_reader: StatusReader<InputCounts>,
-    events: Events,
+    event_receiver: EventReceiver,
     /// The frames the writer had accepted when the stream took it.
-    before: u64,
+    accepted_before: u64,
     latency_offset: Seconds,
     config: StreamConfig,
 }
@@ -130,7 +130,7 @@ impl<F: Float> Input<F> {
         channels: &[u16],
         writer: InletWriter<F>,
     ) -> Result<Self, OpenError<InletWriter<F>>> {
-        Self::open_with(device, config, channels, writer, None)
+        Self::open_with_resampler(device, config, channels, writer, None)
     }
 
     /// Creates a stream, not yet recording, that pushes what `device` records into `writer`, at
@@ -179,30 +179,30 @@ impl<F: Float> Input<F> {
     where
         F: rubato::Sample,
     {
-        Self::open_with(device, config, channels, writer, Some(InputResampler::new))
+        Self::open_with_resampler(device, config, channels, writer, Some(InputResampler::new))
     }
 
-    fn open_with<D: InputDevice + ?Sized>(
+    fn open_with_resampler<D: InputDevice + ?Sized>(
         device: &D,
         config: StreamConfig,
         channels: &[u16],
         writer: InletWriter<F>,
-        resampler: Option<NewResampler<F>>,
+        resampler: Option<ResamplerConstructor<F>>,
     ) -> Result<Self, OpenError<InletWriter<F>>> {
-        let rate = writer.sample_rate();
-        let inlet = writer.map().channels().count();
-        let is_same = config.sample_rate == rate;
-        let resampler = resampler.filter(|_| !is_same);
-        let resampler = resampler.and_then(|new| new(config.sample_rate, rate, inlet));
-        let refusal = if !is_same && resampler.is_none() {
+        let inlet_rate = writer.sample_rate();
+        let inlet_count = writer.map().channels().count();
+        let is_same_rate = config.sample_rate == inlet_rate;
+        let resampler = resampler.filter(|_| !is_same_rate);
+        let resampler = resampler.and_then(|new| new(config.sample_rate, inlet_rate, inlet_count));
+        let refusal = if !is_same_rate && resampler.is_none() {
             Some(OpenErrorKind::Rate {
                 device: config.sample_rate,
-                graph: rate,
+                graph: inlet_rate,
             })
-        } else if channels.len() != inlet {
+        } else if channels.len() != inlet_count {
             Some(OpenErrorKind::Width {
                 given: channels.len(),
-                inlet,
+                inlet: inlet_count,
             })
         } else {
             channels
@@ -216,41 +216,44 @@ impl<F: Float> Input<F> {
         if let Some(kind) = refusal {
             return Err(OpenError::new(kind, writer));
         }
-        let opened = with_buffer_size(config, |config| {
-            let (callback_state, slot) = callback_state::channel();
-            let (reporter, events) = events::channel();
+        let opened = open_with_buffer_size(config, |config| {
+            let (state_sender, state_receiver) = callback_state::callback_state_channel();
+            let (reporter, event_receiver) = events::event_channel();
             let callback = InputCallback {
-                slot,
+                state_receiver,
                 reporter: reporter.clone(),
             };
             let stream = device.open_input(config, callback, reporter)?;
-            Ok((stream, callback_state, events))
+            Ok((stream, state_sender, event_receiver))
         });
-        let (config, (stream, mut callback_state, events)) = match opened {
+        let (config, (stream, mut state_sender, event_receiver)) = match opened {
             Ok(opened) => opened,
             Err(error) => return Err(OpenError::new(OpenErrorKind::Device(error), writer)),
         };
-        let (status_writer, status_reader) = status::input_status_channel(rate);
-        let before = writer.accepted();
-        let capture = Capture {
+        let (status_writer, status_reader) = status::input_status_channel(inlet_rate);
+        let accepted_before = writer.accepted();
+        let capture_state = CaptureState {
             writer,
-            channels: channels.to_vec(),
-            width: config.channels.channels().count(),
-            chunk: vec![F::SILENCE; MAX_INPUT * inlet],
+            device_channels: channels.to_vec(),
+            device_channel_count: config.channels.channels().count(),
+            chunk: vec![F::SILENCE; MAX_INPUT_FRAMES * inlet_count],
             resampler,
             status_writer,
-            guard: Guard::new(),
+            panic_catcher: PanicCatcher::new(),
         };
-        if let Err(capture) = callback_state.send(capture) {
+        if let Err(capture_state) = state_sender.send(capture_state) {
             let error = DeviceError::new(DeviceErrorKind::Invalidated);
-            return Err(OpenError::new(OpenErrorKind::Device(error), capture.writer));
+            return Err(OpenError::new(
+                OpenErrorKind::Device(error),
+                capture_state.writer,
+            ));
         }
         Ok(Self {
             stream,
-            callback_state,
+            state_sender,
             status_reader,
-            events,
-            before,
+            event_receiver,
+            accepted_before,
             latency_offset: Seconds::new(0.0),
             config,
         })
@@ -308,9 +311,9 @@ impl<F: Float> Input<F> {
     pub fn status(&self) -> InputStatus {
         let mut status = self.status_reader.read(self.stream.now(), Instant::now());
         status.add_latency(self.latency_offset);
-        status.dropouts = self.events.dropouts();
-        status.events_lost = self.events.events_lost();
-        status.before = self.before;
+        status.dropouts = self.event_receiver.dropouts();
+        status.events_lost = self.event_receiver.events_lost();
+        status.accepted_before = self.accepted_before;
         status
     }
 
@@ -320,14 +323,14 @@ impl<F: Float> Input<F> {
     /// [`Output::next_event`](crate::Output::next_event).
     #[must_use]
     pub fn next_event(&self) -> Option<Event> {
-        self.events.next_event()
+        self.event_receiver.next_event()
     }
 
     /// Returns `true` once the stream can report nothing more, as
     /// [`Output::is_closed`](crate::Output::is_closed) does.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.events.is_closed()
+        self.event_receiver.is_closed()
     }
 
     /// Returns the stream set to notify `notifier` when there is something to read.
@@ -344,7 +347,7 @@ impl<F: Float> Input<F> {
     /// Panics if the stream already has a notifier.
     #[must_use]
     pub fn with_notifier(self, notifier: Notifier) -> Self {
-        self.events.notify_with(notifier);
+        self.event_receiver.set_notifier(notifier);
         self
     }
 
@@ -394,56 +397,56 @@ impl<F: Float> Input<F> {
     pub fn stop(self) -> Result<InletWriter<F>, StopError> {
         let Self {
             stream,
-            mut callback_state,
+            mut state_sender,
             ..
         } = self;
         drop(stream);
-        let capture = callback_state.take().ok_or(StopError::NotReturned)?;
-        if capture.guard.has_panicked() {
+        let capture_state = state_sender.take_back().ok_or(StopError::NotReturned)?;
+        if capture_state.panic_catcher.has_panicked() {
             return Err(StopError::Panicked);
         }
-        Ok(capture.writer)
+        Ok(capture_state.writer)
     }
 }
 
 /// What the callback captures with.
-struct Capture<F: Float> {
+struct CaptureState<F: Float> {
     writer: InletWriter<F>,
     /// The device channel of each inlet channel.
-    channels: Vec<u16>,
+    device_channels: Vec<u16>,
     /// Device channels in a frame.
-    width: usize,
-    /// [`MAX_INPUT`] frames of the inlet's width, interleaved.
+    device_channel_count: usize,
+    /// [`MAX_INPUT_FRAMES`] frames of the inlet's width, interleaved.
     chunk: Vec<F>,
     /// If the device has another sample rate than the inlet.
     resampler: Option<InputResampler<F>>,
     status_writer: InputStatusWriter,
-    guard: Guard,
+    panic_catcher: PanicCatcher,
 }
 
-impl<F: Float> Capture<F> {
+impl<F: Float> CaptureState<F> {
     fn capture<T: Sample, D: Copy>(
         &mut self,
         data: &[D],
         time: InputTime,
         from_device: impl Fn(D) -> T,
-        report: &Reporter,
+        reporter: &Reporter,
     ) {
-        let began = Instant::now();
+        let started_at = Instant::now();
         let Self {
             writer,
-            channels,
-            width,
+            device_channels,
+            device_channel_count,
             chunk,
             resampler,
             status_writer,
-            guard,
+            panic_catcher,
         } = self;
-        let width = (*width).max(1);
+        let width = (*device_channel_count).max(1);
         let device_frames = data.len() / width;
         // The frames of the inlet, and how much earlier than the device's the first was recorded.
         let (frames, delay) = match resampler {
-            Some(resampler) => (resampler.frames(device_frames), resampler.delay()),
+            Some(resampler) => (resampler.inlet_frames(device_frames), resampler.delay()),
             None => (device_frames, Duration::ZERO),
         };
         // A time of recording after the callback's own is no time.
@@ -453,8 +456,8 @@ impl<F: Float> Capture<F> {
         let recorded = latency.and_then(|_| time.recorded.checked_sub(delay));
         status_writer.start(frames, latency.map(|latency| latency + delay), recorded);
 
-        let mut dropped = 0;
-        guard.run(chunk, F::SILENCE, report, |chunk| {
+        let mut dropped_frames = 0;
+        panic_catcher.run_unless_panicked(chunk, F::SILENCE, reporter, |chunk| {
             let inlet = writer.map().channels();
             if inlet.count() == 0 {
                 return;
@@ -462,28 +465,28 @@ impl<F: Float> Capture<F> {
             let mut push = |chunk: &[F]| {
                 let count = chunk.len() / inlet.count();
                 // What fits, the oldest first; the ring takes whole pushes only.
-                let fits = count.min(writer.remaining_capacity().get());
-                dropped += (count - fits) as u64;
-                if let Ok(view) = Interleaved::new(&chunk[..fits * inlet.count()], inlet) {
+                let fit_count = count.min(writer.remaining_capacity().get());
+                dropped_frames += (count - fit_count) as u64;
+                if let Ok(view) = Interleaved::new(&chunk[..fit_count * inlet.count()], inlet) {
                     // There is room for the view, so it is refused only once the node is gone,
                     // and then its frames are dropped too.
                     if writer.push(view).is_err() {
-                        dropped += fits as u64;
+                        dropped_frames += fit_count as u64;
                     }
                 }
             };
-            for frames in data.chunks(MAX_INPUT * width) {
+            for frames in data.chunks(MAX_INPUT_FRAMES * width) {
                 if let Some(resampler) = resampler {
                     let count = frames.len() / width;
                     let (planes, count) = resampler.process(count, |index, plane| {
-                        let channel = usize::from(channels[index]);
+                        let channel = usize::from(device_channels[index]);
                         let values = frames.iter().skip(channel).step_by(width);
                         for (sample, &value) in plane.iter_mut().zip(values) {
                             *sample = from_device(value).convert_to::<F>();
                         }
                     });
-                    for start in (0..count).step_by(MAX_INPUT) {
-                        let end = count.min(start + MAX_INPUT);
+                    for start in (0..count).step_by(MAX_INPUT_FRAMES) {
+                        let end = count.min(start + MAX_INPUT_FRAMES);
                         for (index, plane) in planes.iter().enumerate() {
                             let samples = chunk.iter_mut().skip(index).step_by(inlet.count());
                             for (sample, &value) in samples.zip(&plane[start..end]) {
@@ -499,7 +502,7 @@ impl<F: Float> Capture<F> {
                     .chunks_mut(inlet.count())
                     .zip(frames.chunks_exact(width))
                 {
-                    for (sample, &channel) in to.iter_mut().zip(channels.iter()) {
+                    for (sample, &channel) in to.iter_mut().zip(device_channels.iter()) {
                         *sample = from_device(from[usize::from(channel)]).convert_to::<F>();
                     }
                     count += 1;
@@ -507,7 +510,7 @@ impl<F: Float> Capture<F> {
                 push(&chunk[..count * inlet.count()]);
             }
         });
-        status_writer.finish(began.elapsed(), dropped);
+        status_writer.finish(started_at.elapsed(), dropped_frames);
     }
 }
 
@@ -528,7 +531,7 @@ pub struct InputTime {
 /// A backend gets one in [`InputDevice::open_input`], and calls [`capture`](Self::capture) with
 /// each buffer that the device recorded. Dropping it gives the writer back to the [`Input`].
 pub struct InputCallback<F: Float> {
-    slot: CallbackStateSlot<Capture<F>>,
+    state_receiver: CallbackStateReceiver<CaptureState<F>>,
     reporter: Reporter,
 }
 
@@ -554,8 +557,8 @@ impl<F: Float> InputCallback<F> {
         from_device: impl Fn(D) -> T,
     ) {
         let _scope = RealtimeScope::enter();
-        if let Some(capture) = self.slot.get() {
-            capture.capture(data, time, from_device, &self.reporter);
+        if let Some(capture_state) = self.state_receiver.receive_state() {
+            capture_state.capture(data, time, from_device, &self.reporter);
         }
     }
 }
