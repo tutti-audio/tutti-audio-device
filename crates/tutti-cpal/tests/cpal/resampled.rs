@@ -118,7 +118,7 @@ fn a_second_of_the_device_is_a_second_of_the_graph() {
 }
 
 /// The part of `heard` that is a sine of `hertz`, and the rest, both as amplitudes.
-fn sine_and_rest(heard: &[f32], hertz: f64, rate: u32) -> (f64, f64) {
+pub(crate) fn sine_and_rest(heard: &[f32], hertz: f64, rate: u32) -> (f64, f64) {
     let phase = |frame: usize| TAU * hertz * frame as f64 / f64::from(rate);
     let sum = |wave: fn(f64) -> f64| -> f64 {
         let values = heard.iter().enumerate();

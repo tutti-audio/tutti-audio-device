@@ -5,6 +5,7 @@ mod events;
 mod fake;
 mod formats;
 mod input;
+mod input_resampled;
 mod microphone;
 mod open;
 mod realtime;
