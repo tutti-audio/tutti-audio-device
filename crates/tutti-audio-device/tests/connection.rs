@@ -401,6 +401,54 @@ fn stop_gives_the_renderer_back() {
     assert!(two.connection.stop().is_ok());
 }
 
+/// The device goes on while the sound fades out.
+#[test]
+fn the_clock_is_at_the_last_frame_after_stop() {
+    let a = device("a");
+    let mut rig = rig(&[&a], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    let clock = rig.connection.clock();
+    let before = clock.rendered();
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (ends, plays) = (Arc::clone(&is_over), a.clone());
+    let thread = thread::spawn(move || {
+        while !ends.load(Relaxed) {
+            plays.render(48);
+            thread::sleep(ms(1));
+        }
+    });
+    let renderer = rig.connection.stop().unwrap();
+    is_over.store(true, Relaxed);
+    thread.join().unwrap();
+    let rendered = Frame::new(renderer.frames_rendered());
+    assert!(rendered > before);
+    assert_eq!(clock.rendered(), rendered);
+}
+
+/// Opening the next device can take seconds.
+#[test]
+fn a_loss_is_told_before_the_next_device_is_opened() {
+    let (a, b) = (device("a"), device("b"));
+    let mut rig = rig(&[&a, &b], ConnectionConfig::new());
+    rig.run(ms(100), &[&a]);
+    a.unplug();
+    assert_eq!(rig.connection.poll(rig.now), Some(rig.now));
+    let event = rig.connection.next_event();
+    assert!(matches!(event, Some(ConnectionEvent::Lost(_))));
+    assert!(rig.connection.device().is_none() && b.open_count() == 0);
+    assert!(rig.connection.poll(rig.now).is_some());
+    assert_eq!(b.open_count(), 1);
+}
+
+/// It would differ from itself, and open the device again each time.
+#[test]
+fn an_offset_that_is_no_number_changes_nothing() {
+    let none = ConnectionConfig::new();
+    for offset in [f64::NAN, f64::INFINITY] {
+        assert_eq!(none.clone().latency_offset(Seconds::new(offset)), none);
+    }
+}
+
 #[test]
 fn a_clock_does_not_keep_a_device_open() {
     let a = device("a");
@@ -496,6 +544,7 @@ fn a_device_that_is_lost_again_before_it_plays_comes_back() {
     rig.run(ms(20_000), &[&a]);
     a.report(DeviceErrorKind::Invalidated);
     // It is open again, and does not run yet.
+    rig.connection.poll(rig.now).unwrap();
     rig.connection.poll(rig.now).unwrap();
     assert_eq!((rig.name(), a.open_count()), (Some("a"), 2));
     a.report(DeviceErrorKind::Invalidated);
@@ -1067,6 +1116,7 @@ fn an_input_goes_to_the_next_device_and_the_inlet_counts_on() {
     assert!(a.record(&[0.5; 100]));
     assert_eq!(clock.status().unwrap().frames, 100);
     a.unplug();
+    connection.poll(now).unwrap();
     connection.poll(now).unwrap();
     connection.poll(now).unwrap();
     assert_eq!(connection.device().unwrap().name, "b");
