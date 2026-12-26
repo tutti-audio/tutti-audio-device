@@ -3,8 +3,8 @@
 
 use cpal::HostId;
 use tutti_buffers::Speaker::{
-    self, BackLeft, BackRight, FrontCenter, FrontLeft, FrontRight, LowFrequency, SideLeft,
-    SideRight,
+    self, BackCenter, BackLeft, BackRight, FrontCenter, FrontLeft, FrontRight, LowFrequency,
+    SideLeft, SideRight, TopBackLeft, TopBackRight, TopFrontLeft, TopFrontRight,
 };
 use tutti_buffers::{ChannelCount, ChannelMap, SpeakerArrangement};
 
@@ -20,8 +20,8 @@ const ALSA: [Speaker; 8] = [
     SideRight,
 ];
 
-/// The order of a wave file, which most others have too.
-const WAVE: [Speaker; 8] = [
+/// The order of a wave file, which most others have too. The four at the top are PulseAudio's.
+const WAVE: [Speaker; 12] = [
     FrontLeft,
     FrontRight,
     FrontCenter,
@@ -30,6 +30,10 @@ const WAVE: [Speaker; 8] = [
     BackRight,
     SideLeft,
     SideRight,
+    TopFrontLeft,
+    TopFrontRight,
+    TopBackLeft,
+    TopBackRight,
 ];
 
 /// Returns the channels of a device of `host` that has `count` of them.
@@ -46,7 +50,19 @@ fn named(host: &str, count: u16) -> ChannelMap {
         // cpal asks PulseAudio for this order. Windows gets the channels as the device has them,
         // which is this order unless the user has set up other speakers.
         ("WASAPI" | "PulseAudio", 4) => &ALSA[..4],
-        ("WASAPI" | "PulseAudio", 6 | 8) => &WAVE[..usize::from(count)],
+        ("WASAPI" | "PulseAudio", 6 | 8) | ("PulseAudio", 3 | 10 | 12) => {
+            &WAVE[..usize::from(count)]
+        }
+        ("PulseAudio", 5) => &[FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight],
+        ("PulseAudio", 7) => &[
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            BackCenter,
+        ],
         // The Web Audio standard names these and no others.
         ("WebAudio" | "AudioWorklet", 4 | 6) => {
             return ChannelMap::default_for(channels);
@@ -105,6 +121,49 @@ mod tests {
     }
 
     #[test]
+    fn pulseaudio_has_more_layouts() {
+        let three = [FrontLeft, FrontRight, FrontCenter];
+        let five = [FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight];
+        let twelve = [
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            SideLeft,
+            SideRight,
+            TopFrontLeft,
+            TopFrontRight,
+            TopBackLeft,
+            TopBackRight,
+        ];
+        let [a, b, c, d, e, f, g, h, i, j, ..] = twelve;
+        let named = |count| named("PulseAudio", count);
+        assert_eq!(named(3), speakers(three));
+        assert_eq!(named(5), speakers(five));
+        assert_eq!(named(7), speakers([a, b, c, d, e, f, BackCenter]));
+        assert_eq!(named(10), speakers([a, b, c, d, e, f, g, h, i, j]));
+        assert_eq!(named(12), speakers(twelve));
+    }
+
+    #[test]
+    fn unusual_counts_are_numbered() {
+        let is_numbered = |host, count| {
+            let channels = ChannelCount::from_count(count);
+            named(host, count) == ChannelMap::Discrete(channels)
+        };
+        for host in ["ALSA", "WASAPI"] {
+            for count in [3, 5, 7].into_iter().chain(9..=32) {
+                assert!(is_numbered(host, count), "{host} {count}");
+            }
+        }
+        for count in [9, 11].into_iter().chain(13..=32) {
+            assert!(is_numbered("PulseAudio", count), "{count}");
+        }
+    }
+
+    #[test]
     fn browsers_have_the_sides_after_the_centre() {
         let six = [
             FrontLeft,
@@ -151,5 +210,17 @@ mod tests {
     fn the_host_of_this_system_is_found() {
         let is_found = |&host: &HostId| channel_map(Some(host), 6) != channel_map(None, 6);
         assert!(cpal::ALL_HOSTS.iter().any(is_found));
+    }
+
+    /// Only checks something on a computer whose audio system lists a device.
+    #[test]
+    fn a_device_knows_its_host() {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        for device in host.devices().into_iter().flatten().take(1) {
+            if device.id().is_ok() {
+                assert_eq!(crate::Device::from(device).host(), Some(host.id()));
+            }
+        }
     }
 }

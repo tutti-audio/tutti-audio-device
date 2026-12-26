@@ -174,10 +174,14 @@ fn places(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
     Some((0..).zip(places?).collect())
 }
 
-/// Returns the speakers of `channels`, or `None` if one is not a speaker with a name.
+/// Returns the speakers of `channels`, or `None` if one is not a speaker with a name. Several can be
+/// unassigned, so that is no name to find a channel by.
 fn names(channels: &ChannelMap) -> Option<&[Speaker]> {
     match channels {
-        ChannelMap::Speakers(speakers) if speakers.is_fully_named() => Some(speakers.as_slice()),
+        ChannelMap::Speakers(speakers) if speakers.is_fully_named() => {
+            let speakers = speakers.as_slice();
+            (!speakers.contains(&Speaker::Unassigned)).then_some(speakers)
+        }
         _ => None,
     }
 }
@@ -187,7 +191,7 @@ mod tests {
     use super::*;
     use tutti_buffers::Speaker::{
         BackCenter, BackLeft, BackRight, FrontCenter, FrontLeft, FrontRight, LowFrequency,
-        SideLeft, SideRight,
+        SideLeft, SideRight, Unassigned,
     };
     use tutti_buffers::{SoundSystem, SpeakerArrangement};
 
@@ -270,5 +274,21 @@ mod tests {
         assert_eq!(found(numbered(3), surround), Some(vec![0, 1, 2]));
         assert_eq!(found(surround, numbered(8)), Some(vec![0, 1, 2, 3, 4, 5]));
         assert_eq!(found(surround, numbered(4)), None);
+        assert_eq!(found(numbered(4), numbered(4)), Some(vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn channels_without_a_speaker_play_in_order() {
+        let unassigned = ChannelMap::Speakers(
+            SpeakerArrangement::new([FrontRight, FrontLeft, Unassigned, Unassigned]).unwrap(),
+        );
+        let unknown = speakers([FrontRight, Speaker::Unknown(40)]);
+        let surround = SoundSystem::Surround51.into();
+        assert_eq!(found(unassigned, unassigned), Some(vec![0, 1, 2, 3]));
+        assert_eq!(found(unassigned, surround), Some(vec![0, 1, 2, 3]));
+        assert_eq!(found(ChannelMap::STEREO, unassigned), Some(vec![0, 1]));
+        assert_eq!(found(ChannelMap::MONO, unassigned), Some(vec![0, 1]));
+        assert_eq!(found(unknown, surround), Some(vec![0, 1]));
+        assert_eq!(found(ChannelMap::STEREO, unknown), Some(vec![0, 1]));
     }
 }

@@ -65,6 +65,16 @@
 //! | WebAudio | front, back | front, centre, low, sides | numbered |
 //! | others | numbered | numbered | numbered |
 //!
+//! PulseAudio also has:
+//!
+//! | Channels | Speakers |
+//! |---|---|
+//! | 3 | front, centre |
+//! | 5 | front, centre, back |
+//! | 7 | front, centre, low, back, back centre |
+//! | 10 | the 8 above, front top |
+//! | 12 | the 10 above, back top |
+//!
 //! All other counts are numbered. Speakers that the user has set up in another order are not
 //! recognized, and neither is an audio interface whose outputs are no speakers.
 //!

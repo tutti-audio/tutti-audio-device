@@ -114,7 +114,7 @@ impl Device {
     }
 
     /// Returns the audio system of the device, or `None` if the device is gone.
-    fn host(&self) -> Option<HostId> {
+    pub(crate) fn host(&self) -> Option<HostId> {
         self.0.id().ok().map(|id| id.host())
     }
 }
