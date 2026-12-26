@@ -67,7 +67,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
-      - run: cargo test -p tutti-cpal --test web --features wasm-bindgen --target wasm32-unknown-unknown --locked
+      # Not Firefox, which has no channels to play on without a sound card.
+      - run: CHROMEDRIVER="$CHROMEWEBDRIVER/chromedriver" cargo test -p tutti-cpal --test web --features wasm-bindgen --target wasm32-unknown-unknown --locked
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
 
