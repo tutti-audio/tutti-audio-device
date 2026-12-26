@@ -224,7 +224,7 @@ pub struct InputStatus {
     /// them as an [`Event`](crate::Event).
     pub events_lost: u64,
     /// How long before the newest callback its first frame was at the microphone's converter, as
-    /// the backend reported it.
+    /// the backend reported it, with the delay of the resampling added if there is one.
     ///
     /// `None` before the first callback, and when the backend gives a capture time later than the
     /// callback's.
@@ -558,13 +558,16 @@ pub(crate) fn input_tally(rate: SampleRate) -> (InputTally, Readings<InputCounts
 
 impl InputTally {
     /// A callback with `frames` frames starts, the first of them captured at `capture` on the
-    /// stream's clock, `latency` before the callback; `None` when the backend states a capture
-    /// time after the callback's.
-    pub(crate) fn start(&mut self, frames: usize, timing: Option<(Duration, Duration)>) {
+    /// stream's clock, `latency` before the callback; `None` for what is not known.
+    pub(crate) fn start(
+        &mut self,
+        frames: usize,
+        latency: Option<Duration>,
+        capture: Option<Duration>,
+    ) {
         let counts = &mut self.counts;
-        counts.latency_nanos = NONE;
-        if let Some((latency, capture)) = timing {
-            counts.latency_nanos = nanos(latency);
+        counts.latency_nanos = latency.map_or(NONE, nanos);
+        if let Some(capture) = capture {
             counts.timed_frame = counts.frames;
             counts.capture_nanos = nanos(capture);
         }

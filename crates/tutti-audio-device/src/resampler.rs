@@ -262,6 +262,9 @@ impl<F: Float> InputResampler<F> {
 
     /// The inlet's frames that the next `frames` of the device give.
     pub(crate) fn frames(&self, frames: usize) -> usize {
+        if frames == 0 {
+            return 0;
+        }
         self.steps.frames_from(self.left + frames)
     }
 

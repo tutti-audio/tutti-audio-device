@@ -105,9 +105,11 @@ pub enum OpenErrorKind {
     Device(#[source] DeviceError),
     /// The stream's sample rate differs from the graph's or the inlet's.
     ///
-    /// To play at another rate, use [`Output::open_resampled`](crate::Output::open_resampled). From
-    /// it, this means that one of the rates is not a whole number of hertz, or that the
-    /// graph's is more than 64 times the device's.
+    /// For another rate, use [`Output::open_resampled`](crate::Output::open_resampled) or
+    /// [`Input::open_resampled`](crate::Input::open_resampled). From them, this means that one of
+    /// the rates is not a whole number of hertz, or that they are too far apart: an output's graph
+    /// has at most 64 times the rate of the device, and an input's two rates differ by at most
+    /// that much.
     #[error("the device rate {} differs from the graph or inlet rate {}", .device.get(), .graph.get())]
     Rate {
         /// The rate in the stream's configuration.

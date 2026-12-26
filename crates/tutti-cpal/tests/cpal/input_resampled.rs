@@ -9,10 +9,13 @@ use std::time::Duration;
 use tutti_cpal::tutti_audio_device::tutti_buffers::SampleFormat;
 use tutti_cpal::tutti_audio_device::tutti_graph::{ChannelMap, Frame, SampleRate};
 use tutti_cpal::tutti_audio_device::tutti_nodes_inlet::InletWriter;
+use tutti_cpal::tutti_audio_device::web_time::Instant;
 use tutti_cpal::tutti_audio_device::{Input, OpenErrorKind, StreamConfig};
 
 /// Rates below, above and far from the inlet's 48 kHz.
-const RATES: [u32; 7] = [8_000, 16_000, 44_100, 47_999, 48_001, 96_000, 192_000];
+const RATES: [u32; 8] = [
+    8_000, 16_000, 44_100, 47_999, 48_001, 96_000, 192_000, 768_000,
+];
 const PERIODS: [usize; 6] = [1, 480, 7, 1_000, 512, 64];
 
 fn at(rate: u32, channels: u16, format: SampleFormat) -> StreamConfig {
@@ -60,11 +63,17 @@ fn each_frame_is_the_sound_of_its_time() {
             let called = recorded + Duration::from_millis(30);
             let first = input.status().frames as usize;
             fake.input(&buffer, called, recorded);
+            fake.set_now(called);
             frames += period;
+            let before = Instant::now();
             let status = input.status();
+            let after = Instant::now();
             let count = status.frames as usize - first;
             let latency = status.latency.unwrap();
             assert!(latency >= Duration::from_millis(30));
+            // The time of the first frame is as long ago as the latency.
+            let captured = status.captured_at(Frame::new(first as u64)).unwrap();
+            assert!(before - latency <= captured && captured <= after - latency);
             // One frame of the device can be too few for one of the inlet.
             if count == 0 {
                 continue;
@@ -72,13 +81,18 @@ fn each_frame_is_the_sound_of_its_time() {
             let heard = mic.render(count).remove(0);
             // When the first of them was recorded, after the filter has begun.
             let start = (called - latency).as_secs_f64() - 1.0;
-            if start < 0.04 {
+            if start < 300.0 / f64::from(rate.min(48_000)) {
                 continue;
             }
             for (index, value) in heard.into_iter().enumerate() {
                 let expected = start + index as f64 / 48_000.0;
                 let error = f64::from(value) - expected;
-                assert!(error.abs() < 2e-5, "{value} is not {expected} at {rate} Hz");
+                // The filter's gain is off by up to two millionths, 114 dB below the sound.
+                let limit = 3e-6 + 2e-6 * expected;
+                assert!(
+                    error.abs() < limit,
+                    "{value} is not {expected} at {rate} Hz"
+                );
             }
         }
         assert_eq!(input.status().dropped, 0);
@@ -175,4 +189,40 @@ fn a_rate_that_cannot_be_converted_gives_the_writer_back() {
         writer = error.into_inner();
     }
     open(&fake, at(44_100, 1, SampleFormat::F32), &[0], writer);
+}
+
+#[test]
+fn an_empty_callback_counts_nothing() {
+    for rate in RATES {
+        let (_mic, fake, input) = mono(rate);
+        for frames in [0, 0, 0, 100, 0, 1, 0, 300] {
+            fake.input(&vec![0.0_f32; frames], Duration::ZERO, Duration::ZERO);
+        }
+        let status = input.status();
+        let writer = input.stop().unwrap();
+        assert_eq!(status.frames, writer.accepted(), "at {rate} Hz");
+    }
+}
+
+/// The filter's delay reaches back to before the clock began, but the latency is known.
+#[test]
+fn a_clock_that_just_started_has_a_latency() {
+    let (_mic, fake, input) = mono(16_000);
+    let ms = Duration::from_millis;
+    fake.input(&[0.0_f32; 96], ms(7), ms(1));
+    let status = input.status();
+    assert!(status.latency.unwrap() > ms(13));
+    assert_eq!(status.captured_at(Frame::new(0)), None);
+}
+
+#[test]
+fn an_inlet_without_channels_records_nothing() {
+    for rate in [16_000, 48_000] {
+        let (_mic, writer) = inlet(ChannelMap::EMPTY, 64);
+        let fake = Fake::new();
+        let input = open(&fake, at(rate, 1, SampleFormat::F32), &[], writer);
+        fake.input(&[0.5_f32; 10], Duration::ZERO, Duration::ZERO);
+        assert!(input.next_event().is_none());
+        assert_eq!(input.status().callbacks, 1);
+    }
 }

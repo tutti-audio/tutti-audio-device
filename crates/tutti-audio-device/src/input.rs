@@ -407,18 +407,21 @@ impl<F: Float> Capture<F> {
             Some(resampler) => (resampler.frames(device_frames), resampler.delay()),
             None => (device_frames, Duration::ZERO),
         };
-        // A time of recording after the callback's own is no time, nor is one before the clock's
-        // start, which the first frames of a converted stream can have.
+        // A time of recording after the callback's own is no time.
         let latency = time.called.checked_sub(time.recorded);
-        let recorded = time.recorded.checked_sub(delay);
-        let timing = latency.map(|latency| latency + delay).zip(recorded);
-        tally.start(frames, timing);
+        // Nor is one before the clock's start, which the first frames of a converted stream can
+        // have.
+        let recorded = latency.and_then(|_| time.recorded.checked_sub(delay));
+        tally.start(frames, latency.map(|latency| latency + delay), recorded);
 
         let mut dropped = 0;
         guard.run(chunk, F::SILENCE, report, |chunk| {
             let inlet = writer.map().channels();
+            if inlet.count() == 0 {
+                return;
+            }
             let mut push = |chunk: &[F]| {
-                let count = chunk.len() / inlet.count().max(1);
+                let count = chunk.len() / inlet.count();
                 // What fits, the oldest first; the ring takes whole pushes only.
                 let fits = count.min(writer.remaining_capacity().get());
                 dropped += (count - fits) as u64;
