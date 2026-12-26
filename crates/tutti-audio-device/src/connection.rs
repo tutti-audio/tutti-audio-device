@@ -94,10 +94,15 @@ impl ConnectionConfig {
 
     /// Corrects the delay that the device states, by adding `offset` to it.
     ///
-    /// See [`Output::set_latency_offset`](crate::Output::set_latency_offset).
+    /// See [`Output::set_latency_offset`](crate::Output::set_latency_offset). One that is infinite or
+    /// not a number corrects nothing.
     #[must_use]
     pub const fn latency_offset(mut self, offset: Seconds) -> Self {
-        self.latency_offset = offset;
+        self.latency_offset = if offset.get().is_finite() {
+            offset
+        } else {
+            Seconds::new(0.0)
+        };
         self
     }
 
@@ -477,6 +482,10 @@ impl<S: DeviceStream> Connection<S> {
                 self.handle_loss(error, now);
             } else if let Some(next) = self.advance(now) {
                 return Some(next);
+            }
+            if matches!(self.state, State::Closed(_)) {
+                // Opening the next one can take long, so what happened to this one is told first.
+                return Some(now);
             }
         }
         if matches!(self.state, State::Closed(_)) {
@@ -889,7 +898,9 @@ impl<S: DeviceStream> Connection<S> {
                 stream.fade_out();
                 wait_until(|| stream.is_silent() || stream.is_closed());
             }
-            self.state = State::Closed(stream.stop()?);
+            let graph_end = stream.stop()?;
+            lock(&self.shared).next_frame = S::resume_frame(&graph_end);
+            self.state = State::Closed(graph_end);
         }
         match self.take_state() {
             State::Closed(graph_end) => Ok(graph_end),
@@ -914,7 +925,6 @@ fn wait_until(condition: impl Fn() -> bool) {
 impl<S: DeviceStream> Drop for Connection<S> {
     fn drop(&mut self) {
         // Not left to a clock, which can live longer.
-        let stream = lock(&self.shared).stream.take();
-        drop(stream);
+        drop(take_stream(&self.shared));
     }
 }
