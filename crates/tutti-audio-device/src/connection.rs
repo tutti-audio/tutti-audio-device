@@ -176,7 +176,8 @@ pub enum ConnectionError {
     /// The code that renders or records panicked.
     #[error("the code that runs on the audio thread panicked")]
     Panicked,
-    /// The system did not let go of a device that was closed.
+    /// The system did not let go of a device that was closed. In a web page it can also mean that
+    /// the code that renders panicked.
     #[error("the system did not close the device")]
     NotClosed,
     /// The graph was built for offline rendering.
