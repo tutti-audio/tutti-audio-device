@@ -10,8 +10,8 @@ use tutti_cpal::tutti_audio_device::tutti_buffers::{ChannelCount, SampleFormat};
 use tutti_cpal::tutti_audio_device::tutti_graph::{ChannelMap, RenderMode, SampleRate, Samples};
 use tutti_cpal::tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_cpal::tutti_audio_device::{
-    DeviceErrorKind, Event, Input, InputDevice, OpenErrorKind, Output, OutputDevice, Routing,
-    StreamConfig,
+    DeviceErrorKind, DeviceId, Event, Input, InputDevice, OpenErrorKind, Output, OutputDevice,
+    Routing, StreamConfig,
 };
 
 const SIZES: SupportedBufferSize = SupportedBufferSize::Range { min: 64, max: 1024 };
@@ -268,4 +268,29 @@ fn a_device_that_is_gone_can_still_be_printed() {
     assert_eq!(fake.device().to_string(), "Fake");
     fake.forget_name();
     assert_eq!(fake.device().to_string(), "unknown device");
+}
+
+#[test]
+fn a_device_keeps_the_id_it_was_found_with() {
+    let fake = Fake::new();
+    assert_eq!(fake.device().id(), None);
+    fake.set_id("speakers");
+    let device = fake.device();
+    fake.set_id("headphones");
+    // As the default device of Windows does, once the user has chosen another default.
+    assert_eq!(device.id(), Some(&DeviceId::new("custom:speakers")));
+    assert_ne!(device, fake.device());
+}
+
+#[test]
+fn the_capabilities_are_those_of_the_direction() {
+    let fake = Fake::new();
+    let supported = vec![range(1, 44_100, 48_000, CpalFormat::I16)];
+    fake.support(default(1, 48_000, CpalFormat::I16), supported);
+    fake.only_record();
+    let input = fake.device().input_capabilities().unwrap();
+    assert_eq!(input.channels, [ChannelCount::MONO]);
+    assert_eq!(input.sample_rates.len(), 2);
+    let error = fake.device().output_capabilities().unwrap_err();
+    assert_eq!(error.kind(), DeviceErrorKind::UnsupportedConfig);
 }

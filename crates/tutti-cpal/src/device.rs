@@ -2,13 +2,15 @@
 
 use crate::error::device_error;
 use crate::format::{self, DeviceSample, WithSample, with_format};
+use crate::list;
 use crate::speakers::channel_map;
 use core::fmt;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{HostId, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+use std::hash::{Hash, Hasher};
 use std::time::Duration;
 use tutti_audio_device::{
-    DeviceError, DeviceErrorKind, InputCallback, InputDevice, InputTime, OutputCallback,
+    DeviceError, DeviceErrorKind, DeviceId, InputCallback, InputDevice, InputTime, OutputCallback,
     OutputDevice, OutputTime, Reporter, StreamConfig,
 };
 use tutti_graph::{Float, SampleRate, Samples};
@@ -16,8 +18,8 @@ use tutti_graph::{Float, SampleRate, Samples};
 /// A sound card, or another device that the system plays on or records from.
 ///
 /// Give it to [`Output::open`](tutti_audio_device::Output::open) or
-/// [`Input::open`](tutti_audio_device::Input::open). For a device that the user chose from a list,
-/// make one from a [`cpal::Device`] with [`new`](Self::new).
+/// [`Input::open`](tutti_audio_device::Input::open). To let the user choose, list
+/// the [`outputs`](Self::outputs) or the [`inputs`](Self::inputs).
 ///
 /// # Examples
 ///
@@ -32,28 +34,51 @@ use tutti_graph::{Float, SampleRate, Samples};
 ///     Ok(())
 /// }
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Device(cpal::Device);
+#[derive(Clone, Debug)]
+pub struct Device {
+    device: cpal::Device,
+    /// Read when the device is made, because the answer of some devices changes later.
+    id: Option<DeviceId>,
+    /// The same device with ALSA's conversion of formats, for when `device` has none to use.
+    converting: Option<cpal::Device>,
+}
 
 impl Device {
     /// Creates a device from one of cpal's.
     ///
     /// # Examples
     ///
-    /// Listing the outputs, to let the user choose:
+    /// A name of ALSA that [`outputs`](Self::outputs) does not list:
     ///
     /// ```no_run
-    /// use tutti_cpal::cpal::traits::HostTrait;
+    /// use tutti_cpal::cpal::traits::{DeviceTrait, HostTrait};
     /// use tutti_cpal::{Device, cpal};
     ///
-    /// fn outputs() -> Result<Vec<Device>, cpal::Error> {
-    ///     let devices = cpal::default_host().output_devices()?;
-    ///     Ok(devices.map(Device::new).collect())
+    /// fn surround() -> Result<Option<Device>, cpal::Error> {
+    ///     let mut devices = cpal::default_host().output_devices()?;
+    ///     let is_surround = |device: &cpal::Device| {
+    ///         let id = device.id();
+    ///         id.is_ok_and(|id| id.id().starts_with("surround51:"))
+    ///     };
+    ///     Ok(devices.find(is_surround).map(Device::new))
     /// }
     /// ```
     #[must_use]
-    pub const fn new(device: cpal::Device) -> Self {
-        Self(device)
+    pub fn new(device: cpal::Device) -> Self {
+        let id = list::id_of(&device);
+        Self {
+            device,
+            id,
+            converting: None,
+        }
+    }
+
+    /// Creates a device that is opened as `converting` where cpal has no name for its formats.
+    pub(crate) fn with_conversion(device: cpal::Device, converting: Option<cpal::Device>) -> Self {
+        Self {
+            converting,
+            ..Self::new(device)
+        }
     }
 
     /// Returns the device that the system plays on by default, or `None` if there is none.
@@ -62,19 +87,51 @@ impl Device {
     /// stays on this device.
     #[must_use]
     pub fn default_output() -> Option<Self> {
-        cpal::default_host().default_output_device().map(Self)
+        cpal::default_host().default_output_device().map(Self::new)
     }
 
     /// Returns the device that the system records from by default, or `None` if there is none.
     #[must_use]
     pub fn default_input() -> Option<Self> {
-        cpal::default_host().default_input_device().map(Self)
+        cpal::default_host().default_input_device().map(Self::new)
     }
 
     /// Returns cpal's device.
     #[must_use]
     pub const fn as_cpal(&self) -> &cpal::Device {
-        &self.0
+        &self.device
+    }
+
+    /// Returns the id of the device, to save it, or `None` if the device was gone when this was made.
+    ///
+    /// It never changes, also when this is the default device and the user chooses another default.
+    ///
+    /// The id of an ALSA card has the name of the card, and not its number, which can be another one
+    /// after a restart. Of two cards of the same kind, which one is which can still change.
+    ///
+    /// [`output`](Self::output) has an example.
+    #[must_use]
+    pub const fn id(&self) -> Option<&DeviceId> {
+        self.id.as_ref()
+    }
+
+    /// Returns the device of cpal to play on.
+    pub(crate) fn for_output(&self) -> &cpal::Device {
+        self.or_converting(|| self.device.supported_output_configs())
+    }
+
+    /// Returns the device of cpal to record from.
+    pub(crate) fn for_input(&self) -> &cpal::Device {
+        self.or_converting(|| self.device.supported_input_configs())
+    }
+
+    fn or_converting<C: Iterator<Item = SupportedStreamConfigRange>>(
+        &self,
+        configs: impl FnOnce() -> Result<C, cpal::Error>,
+    ) -> &cpal::Device {
+        let converting = self.converting.as_ref();
+        let converting = converting.filter(|_| has_no_format(configs()));
+        converting.unwrap_or(&self.device)
     }
 
     /// Returns the settings that stand for one of the device's configurations of cpal, with a
@@ -115,20 +172,20 @@ impl Device {
 
     /// Returns the audio system of the device, or `None` if the device is gone.
     pub(crate) fn host(&self) -> Option<HostId> {
-        self.0.id().ok().map(|id| id.host())
+        self.device.id().ok().map(|id| id.host())
     }
 }
 
 impl From<cpal::Device> for Device {
     fn from(device: cpal::Device) -> Self {
-        Self(device)
+        Self::new(device)
     }
 }
 
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // cpal's own `Display` returns an error for a device that is gone, and `to_string` panics on one.
-        match self.0.description() {
+        match self.device.description() {
             Ok(description) => description.fmt(f),
             Err(_) => f.write_str("unknown device"),
         }
@@ -137,9 +194,10 @@ impl fmt::Display for Device {
 
 impl OutputDevice for Device {
     fn output_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
-        let default = self.0.default_output_config().map_err(device_error)?;
+        let device = self.for_output();
+        let default = device.default_output_config().map_err(device_error)?;
         choose(self.host(), default, sample_rate, || {
-            let configs = self.0.supported_output_configs().map_err(device_error)?;
+            let configs = device.supported_output_configs().map_err(device_error)?;
             Ok(configs.collect())
         })
     }
@@ -150,9 +208,10 @@ impl OutputDevice for Device {
         callback: OutputCallback<F>,
         reporter: Reporter,
     ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError> {
-        let configs = || self.0.supported_output_configs().map(Iterator::collect);
+        let device = self.for_output();
+        let configs = || device.supported_output_configs().map(Iterator::collect);
         let build = BuildOutput {
-            device: &self.0,
+            device,
             config: to_cpal(&config, configs)?,
             callback,
             reporter,
@@ -163,9 +222,10 @@ impl OutputDevice for Device {
 
 impl InputDevice for Device {
     fn input_config(&self, sample_rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
-        let default = self.0.default_input_config().map_err(device_error)?;
+        let device = self.for_input();
+        let default = device.default_input_config().map_err(device_error)?;
         choose(self.host(), default, sample_rate, || {
-            let configs = self.0.supported_input_configs().map_err(device_error)?;
+            let configs = device.supported_input_configs().map_err(device_error)?;
             Ok(configs.collect())
         })
     }
@@ -176,15 +236,41 @@ impl InputDevice for Device {
         callback: InputCallback<F>,
         reporter: Reporter,
     ) -> Result<Box<dyn tutti_audio_device::Stream>, DeviceError> {
-        let configs = || self.0.supported_input_configs().map(Iterator::collect);
+        let device = self.for_input();
+        let configs = || device.supported_input_configs().map(Iterator::collect);
         let build = BuildInput {
-            device: &self.0,
+            device,
             config: to_cpal(&config, configs)?,
             callback,
             reporter,
         };
         open(config, build)
     }
+}
+
+/// Two are equal if they are the same device of the system.
+impl PartialEq for Device {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.device, &self.id) == (&other.device, &other.id)
+    }
+}
+
+impl Eq for Device {}
+
+impl Hash for Device {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.device, &self.id).hash(state);
+    }
+}
+
+/// Returns whether a device can be opened, but in no format that cpal knows. That is so for the
+/// interfaces that take only packed 24 bits. One that is in use says nothing.
+fn has_no_format(
+    configs: Result<impl Iterator<Item = SupportedStreamConfigRange>, cpal::Error>,
+) -> bool {
+    configs.is_ok_and(|mut configs| {
+        !configs.any(|range| format::from_cpal(range.sample_format()).is_some())
+    })
 }
 
 /// Returns the configuration closest to `default`, at `sample_rate` if there is one.
@@ -392,5 +478,27 @@ impl<F: Float> WithSample for BuildInput<'_, F> {
             report(self.reporter),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpal::{Error, ErrorKind, SampleFormat};
+
+    #[test]
+    fn a_device_is_converted_only_if_it_has_no_format() {
+        let with = |format| {
+            let any = SupportedBufferSize::Unknown;
+            SupportedStreamConfigRange::new(2, 48_000, 48_000, any, format)
+        };
+        let has_none = |formats: &[SampleFormat]| {
+            has_no_format(Ok(formats.iter().map(|&format| with(format))))
+        };
+        assert!(has_none(&[]));
+        assert!(has_none(&[SampleFormat::DsdU8]));
+        assert!(!has_none(&[SampleFormat::DsdU8, SampleFormat::I16]));
+        let busy: Result<std::vec::IntoIter<_>, _> = Err(Error::new(ErrorKind::DeviceBusy));
+        assert!(!has_no_format(busy));
     }
 }

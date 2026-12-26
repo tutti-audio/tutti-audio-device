@@ -25,6 +25,8 @@ pulseaudio = ["cpal/pulseaudio"]
 realtime = ["cpal/realtime"]
 # On Linux `realtime` asks through D-Bus, which needs libdbus.
 realtime-dbus = ["cpal/realtime-dbus"]
+# `DeviceId` can be saved with the settings of an app.
+serde = ["tutti-audio-device/serde"]
 # The WebAudio host.
 wasm-bindgen = ["cpal/wasm-bindgen"]
 

@@ -9,6 +9,7 @@ microphone, using an audio graph: sound generators and effects wired together.
 
 * Play a [tutti-graph](https://github.com/tutti-audio/tutti-graph) graph on speakers,
   headphones or an audio interface.
+* List the devices, and find the one that the user chose the next time.
 * Feed a microphone or line input into the graph, to record it or add effects to it.
 * Find out when a device is unplugged, and carry on with another one.
 * Measure the delay and the glitches, and line up what is on screen with what is heard.
