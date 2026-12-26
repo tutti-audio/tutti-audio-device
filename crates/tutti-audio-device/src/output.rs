@@ -75,7 +75,8 @@ use web_time::Instant;
 ///
 /// Past that the renderer stays with the backend, which frees it on its own thread if it drops the
 /// callback later. Until then, dropping a [`Graph`](tutti_graph::Graph) that renders on several
-/// threads blocks. In a web page a drop does not wait.
+/// threads blocks. In a web page a drop does not wait, and frees the renderer unless the callback
+/// panicked.
 ///
 /// Use [`stop`](Self::stop) to get the renderer back instead.
 pub struct Output<F: Float> {
@@ -277,7 +278,9 @@ impl<F: Float> Output<F> {
 
     /// Returns the settings that the device was opened with.
     ///
-    /// They are those given to `open`, without the buffer size if the device refused it.
+    /// They are those given to `open`, without the buffer size if the device refused it. A device
+    /// that has only longer or shorter buffers takes the nearest, and this still says what was
+    /// asked for.
     #[must_use]
     pub const fn config(&self) -> StreamConfig {
         self.config
@@ -461,7 +464,8 @@ impl<F: Float> Output<F> {
     ///
     /// * [`StopError::Panicked`] if the callback panicked. The renderer is dropped here.
     /// * [`StopError::NotReturned`] if the backend still has the callback when the wait ends. The
-    ///   renderer stays with the backend, as when an `Output` is dropped.
+    ///   renderer stays with the backend, as when an `Output` is dropped. In a web page
+    ///   it means that the callback panicked.
     ///
     /// # Examples
     ///
@@ -499,6 +503,26 @@ impl<F: Float> Output<F> {
     /// Returns the backend's error if it cannot start the stream.
     pub fn play(&self) -> Result<(), DeviceError> {
         self.fade_control.resume_sound(|| self.stream.play())
+    }
+
+    /// Returns `true` while the system holds the sound back until the user does something.
+    ///
+    /// A web page has no sound before the user has clicked on it or pressed a key. Call
+    /// [`play`](Self::play) again then, from the function that handles the click. The sound starts
+    /// where the stream started, and nothing is missed. On the other systems it is always `false`.
+    ///
+    /// It is `false` before the first call of `play`.
+    ///
+    /// The device asks for no more sound meanwhile, which is not a
+    /// [stall](crate::StallTimer).
+    #[must_use]
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.stream.is_waiting_for_user()
+    }
+
+    /// Asks for the sound that the system holds back, and leaves a fade as it is.
+    pub(crate) fn ask_again(&self) -> Result<(), DeviceError> {
+        self.stream.play()
     }
 
     /// Pauses playing; [`play`](Self::play) resumes it.
@@ -828,8 +852,8 @@ impl<F: Float> OutputCallback<F> {
     ) {
         let _scope = RealtimeScope::enter();
         data.fill(to_device(T::SILENCE));
-        if let Some(render_state) = self.state_receiver.receive_state() {
+        self.state_receiver.with_state(|render_state| {
             render_state.render(data, time, to_device, &self.reporter);
-        }
+        });
     }
 }

@@ -365,9 +365,14 @@ fn to_cpal_config(
         return Err(unsupported());
     }
     let buffer_size = match config.buffer_size {
+        None if cfg!(target_arch = "wasm32") => {
+            cpal::BufferSize::Fixed(min_buffer_size(sample_rate))
+        }
         None => cpal::BufferSize::Default,
         Some(frames) => {
-            let frames = u32::try_from(frames.get()).unwrap_or(u32::MAX).max(1);
+            let frames = u32::try_from(frames.get())
+                .unwrap_or(u32::MAX)
+                .max(min_buffer_size(sample_rate));
             // One that lists nothing gets the size as it is, and may still take it.
             let configs = configs().unwrap_or_default();
             let range = configs.iter().find(|range| {
@@ -388,6 +393,21 @@ fn to_cpal_config(
     })
 }
 
+/// Returns the fewest frames that a device is asked to take at once.
+///
+/// cpal has two buffers on their way to the browser, and fills one again when the browser says that
+/// it was played. That takes too long for short ones: Chrome played half of the sound with 11 ms
+/// and all of it from 21 ms on. cpal's own default for the web is 2048 frames, and this is as long
+/// as they are at 48 kHz.
+fn min_buffer_size(sample_rate: u32) -> u32 {
+    if cfg!(target_arch = "wasm32") {
+        let frames = (u64::from(sample_rate) * 2048).div_ceil(48_000);
+        u32::try_from(frames).unwrap_or(u32::MAX)
+    } else {
+        1
+    }
+}
+
 /// Opens the stream that `build` makes for the format of `config`.
 fn open_stream<B>(
     config: StreamConfig,
@@ -398,11 +418,16 @@ where
 {
     let stream = visit_format(config.format, build)
         .ok_or_else(|| DeviceError::new(DeviceErrorKind::UnsupportedConfig))?;
-    Ok(Box::new(CpalStream(stream.map_err(to_device_error)?)))
+    let stream = stream.map_err(to_device_error)?;
+    #[cfg(target_arch = "wasm32")]
+    let stream = crate::web::WebStream::new(CpalStream(stream));
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream = CpalStream(stream);
+    Ok(Box::new(stream))
 }
 
 /// An open stream of cpal.
-struct CpalStream(cpal::Stream);
+pub(crate) struct CpalStream(cpal::Stream);
 
 impl tutti_audio_device::Stream for CpalStream {
     fn play(&self) -> Result<(), DeviceError> {

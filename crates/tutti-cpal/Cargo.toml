@@ -40,6 +40,10 @@ tutti-buffers = { workspace = true }
 # The sample rates of a device.
 tutti-graph = { workspace = true }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Asks the browser whether the user has clicked.
+js-sys = "0.3.108"
+
 [dev-dependencies]
 # The nodes and units of the examples.
 tutti-nodes-oscillator = { workspace = true }
@@ -55,6 +59,17 @@ tutti-rt-notify = { workspace = true }
 # The tests' fake device is a `cpal::Device` over cpal's `custom` host.
 cpal = { version = "0.18.2", default-features = false, features = ["custom"] }
 assert_no_alloc = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+# The tests in a browser.
+wasm-bindgen-futures = "0.4.81"
+wasm-bindgen-test = "0.3.81"
+
+[[test]]
+# In a browser: `cargo test -p tutti-cpal --test web --features wasm-bindgen --target wasm32-unknown-unknown`,
+# with the runner of wasm-bindgen.
+name = "web"
+path = "tests/web.rs"
 
 [[test]]
 name = "cpal"

@@ -516,6 +516,64 @@ fn a_better_device_that_never_asks_gives_way() {
 }
 
 #[test]
+fn a_device_that_waits_for_the_user_is_not_given_up() {
+    let (a, b) = (device("a"), device("b"));
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a, &b], ConnectionConfig::new());
+    assert!(!app.connection.is_waiting_for_user());
+    assert_eq!(app.run(ms(60_000), &[]), ["opened a", "running"]);
+    assert!(app.connection.is_waiting_for_user());
+
+    // The click. The next poll starts the sound.
+    a.wait_for_user(false);
+    assert_eq!(app.run(ms(100), &[]), [""; 0]);
+    assert!(!app.connection.is_waiting_for_user());
+    assert!(a.render(4).is_some());
+
+    // From here on it can stall. It is opened once more, since it has worked.
+    app.run(ms(5_000), &[&b]);
+    assert_eq!((app.device_name(), a.open_count()), (Some("b"), 2));
+}
+
+#[test]
+fn waiting_for_the_user_does_not_count_towards_a_stall() {
+    let a = device("a");
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(10_000), &[]);
+    a.wait_for_user(false);
+    app.run(ms(1_500), &[]);
+    assert_eq!(a.open_count(), 1);
+}
+
+#[test]
+fn a_click_during_the_fade_does_not_bring_the_sound_back() {
+    let (a, b) = (device("a"), device("b"));
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(1_000), &[]);
+    app.devices.lock().unwrap().insert(0, b.clone());
+    app.connection.reopen(app.now);
+    a.wait_for_user(false);
+    // Much less than the longest time that a fade may take.
+    app.run(ms(100), &[&a, &b]);
+    assert_eq!(app.device_name(), Some("b"));
+}
+
+#[test]
+fn a_device_that_waits_for_the_user_can_be_closed() {
+    let (a, b) = (device("a"), device("b"));
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(1_000), &[]);
+    app.devices.lock().unwrap().insert(0, b.clone());
+    app.connection.reopen(app.now);
+    app.run(ms(1_000), &[&b]);
+    assert_eq!(app.device_name(), Some("b"));
+    assert!(!app.connection.is_waiting_for_user());
+}
+
+#[test]
 fn devices_that_never_ask_do_not_delay_one_that_works() {
     let (a, b, c) = (device("a"), device("b"), device("c"));
     let mut app = start_app(&[&a, &b, &c], ConnectionConfig::new());
