@@ -2,16 +2,16 @@
 
 use crate::connection::{
     self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
-    lock_stream,
 };
 use crate::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, OpenDevice, Output,
     OutputDevice, OutputStatus, Routing, StopError, StreamConfig,
 };
 use core::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tutti_buffers::{ChannelCount, ChannelMap};
 use tutti_graph::{Float, Frame, NodeKey, Renderer, Samples, Seconds};
+use tutti_rt_lock::Mutex;
 use web_time::Instant;
 
 /// An output of a graph that an [`OutputConnection`] can play.
@@ -363,7 +363,7 @@ trait ReadOutput: Send + Sync {
 
 impl<F: Float> ReadOutput for Mutex<SharedStream<Output<F>>> {
     fn read_status(&self) -> Result<OutputStatus, u64> {
-        let shared_stream = lock_stream(self);
+        let shared_stream = self.lock();
         shared_stream
             .stream
             .as_ref()

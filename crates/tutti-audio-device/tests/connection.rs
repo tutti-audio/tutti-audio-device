@@ -2,9 +2,9 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::{ChannelCount, ChannelMap, SoundSystem};
@@ -18,6 +18,7 @@ use tutti_audio_device::{
     GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock, OutputConnection,
     OutputDevice, Reporter, StopError, Stream, StreamConfig, TestDevice,
 };
+use tutti_rt_lock::Mutex;
 
 const SPEAKERS: NodeKey = NodeKey::new(1);
 
@@ -61,8 +62,8 @@ fn start_app_with_outputs(
     let search_count = Arc::new(Mutex::new(0));
     let (listed, counted) = (Arc::clone(&device_list), Arc::clone(&search_count));
     let find_devices = move || {
-        *counted.lock().unwrap() += 1;
-        listed.lock().unwrap().clone()
+        *counted.lock() += 1;
+        listed.lock().clone()
     };
     let outputs = outputs.to_vec();
     TestApp {
@@ -111,7 +112,7 @@ impl TestApp {
     }
 
     fn set_devices(&self, devices: &[&TestDevice]) {
-        *self.devices.lock().unwrap() = devices.iter().copied().cloned().collect();
+        *self.devices.lock() = devices.iter().copied().cloned().collect();
     }
 
     fn device_name(&self) -> Option<&str> {
@@ -119,7 +120,7 @@ impl TestApp {
     }
 
     fn search_count(&self) -> usize {
-        *self.search_count.lock().unwrap()
+        *self.search_count.lock()
     }
 }
 
@@ -598,7 +599,7 @@ fn a_click_during_the_fade_does_not_bring_the_sound_back() {
     a.wait_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(1_000), &[]);
-    app.devices.lock().unwrap().insert(0, b.clone());
+    app.devices.lock().insert(0, b.clone());
     app.connection.reopen(app.now);
     a.wait_for_user(false);
     // Much less than the longest time that a fade may take.
@@ -612,7 +613,7 @@ fn a_device_that_waits_for_the_user_can_be_closed() {
     a.wait_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(1_000), &[]);
-    app.devices.lock().unwrap().insert(0, b.clone());
+    app.devices.lock().insert(0, b.clone());
     app.connection.reopen(app.now);
     app.run(ms(1_000), &[&b]);
     assert_eq!(app.device_name(), Some("b"));
@@ -932,7 +933,7 @@ struct QuirkyStream {
 impl QuirkyStream {
     /// Another thread gets an answer from the clock while the device is busy.
     fn read_clock(&self) {
-        let Some(clock) = self.clock.lock().unwrap().clone() else {
+        let Some(clock) = self.clock.lock().clone() else {
             return;
         };
         let (sender, receiver) = mpsc::channel();
@@ -1020,7 +1021,7 @@ fn connect_quirky(
         .unwrap();
     parts.graph.commit().unwrap();
     let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
-    let find_devices = move || devices.lock().unwrap().clone();
+    let find_devices = move || devices.lock().clone();
     let connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
     (connection, parts.graph)
 }
@@ -1037,7 +1038,7 @@ fn a_clock_does_not_wait_for_a_device() {
     connection.poll(now).unwrap();
     a.device.render(4_800).unwrap();
     for device in [&a, &b] {
-        *device.clock.lock().unwrap() = Some(connection.clock());
+        *device.clock.lock() = Some(connection.clock());
     }
     // The close of one, the start of the next and its close.
     a.device.unplug();
@@ -1072,7 +1073,7 @@ fn a_better_device_is_found_after_one_with_the_same_name_is_gone() {
     let now = Instant::now();
     for passed in 0..60 {
         if passed == 10 {
-            *list.lock().unwrap() = vec![third.clone(), second.clone()];
+            *list.lock() = vec![third.clone(), second.clone()];
         }
         connection.poll(now + ms(100) * passed).unwrap();
         b.render(4_800);
@@ -1137,7 +1138,7 @@ fn devices_with_one_name_are_told_apart_by_their_ids() {
     connection.poll(now).unwrap();
     // The first in the list is another one now, and better.
     a.refuse_to_open(None);
-    *list.lock().unwrap() = vec![first, second];
+    *list.lock() = vec![first, second];
     for passed in 0..30 {
         b.render(4_800);
         connection.poll(now + ms(100) * passed).unwrap();

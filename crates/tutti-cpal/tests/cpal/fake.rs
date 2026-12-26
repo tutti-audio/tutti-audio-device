@@ -4,6 +4,11 @@
 //!
 //! A [`FakeCard`] is the device and its one stream. Its clones are the same device.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "a backend reports errors inside a data callback, where the shared lock panics"
+)]
+
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{
     BufferSize, Data, DeviceDescription, DeviceDescriptionBuilder, DeviceId, Error, ErrorKind,

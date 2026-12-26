@@ -5,11 +5,12 @@ use crate::{
     Stream, StreamConfig,
 };
 use core::fmt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tutti_buffers::{ChannelMap, SampleFormat};
 use tutti_graph::{Float, SampleRate, Samples};
+use tutti_rt_lock::{Condvar, Mutex};
 use web_time::Instant;
 
 /// The frames asked for at once, if the configuration does not say.
@@ -136,7 +137,7 @@ struct PlaybackState {
 
 impl SharedPlayback {
     fn lock_state(&self) -> MutexGuard<'_, PlaybackState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn update_state(&self, update: impl FnOnce(&mut PlaybackState)) {
@@ -151,10 +152,7 @@ impl SharedPlayback {
         while !state.is_closed {
             if !state.is_playing {
                 next_time = None;
-                state = self
-                    .state_changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                state = self.state_changed.wait(state);
                 continue;
             }
             let now = Instant::now();
@@ -164,7 +162,7 @@ impl SharedPlayback {
                 .filter(|wait_time| !wait_time.is_zero())
             {
                 let wait_result = self.state_changed.wait_timeout(state, wait_time);
-                state = wait_result.unwrap_or_else(PoisonError::into_inner).0;
+                state = wait_result.0;
                 continue;
             }
             next_time = Some(next_render_time(due_time, now, period));

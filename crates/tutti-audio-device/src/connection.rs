@@ -6,10 +6,11 @@ use crate::{
     StreamConfig,
 };
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 use tutti_buffers::{ChannelCount, ChannelMap};
 use tutti_graph::{SampleRate, Samples, Seconds};
+use tutti_rt_lock::Mutex;
 use web_time::Instant;
 
 /// Between two looks at which devices there are.
@@ -381,16 +382,10 @@ pub(crate) struct SharedStream<S> {
     pub(crate) next_frame: u64,
 }
 
-pub(crate) fn lock_stream<S>(
-    shared_stream: &Mutex<SharedStream<S>>,
-) -> MutexGuard<'_, SharedStream<S>> {
-    shared_stream.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
 /// meanwhile where the stream was.
 fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Option<S> {
-    let mut shared_stream = lock_stream(shared_stream);
+    let mut shared_stream = shared_stream.lock();
     let stream = shared_stream.stream.take()?;
     shared_stream.next_frame = stream.next_frame();
     Some(stream)
@@ -470,7 +465,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) fn is_waiting_for_user(&self) -> bool {
-        lock_stream(&self.shared_stream)
+        self.shared_stream
+            .lock()
             .stream
             .as_ref()
             .is_some_and(S::is_waiting_for_user)
@@ -479,7 +475,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     pub(crate) fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
         let offset = config.latency_offset;
         let old_config = std::mem::replace(&mut self.config, config);
-        if let Some(stream) = &mut lock_stream(&self.shared_stream).stream {
+        if let Some(stream) = &mut self.shared_stream.lock().stream {
             stream.set_latency_offset(offset);
         }
         // The offset is the only thing that needs no other stream.
@@ -541,7 +537,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 fade_deadline: Some(fade_deadline),
                 ..
             } => {
-                let is_silent = lock_stream(&self.shared_stream)
+                let is_silent = self
+                    .shared_stream
+                    .lock()
                     .stream
                     .as_ref()
                     .is_none_or(S::is_silent);
@@ -590,7 +588,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             return;
         };
         let play_result = stream.play();
-        lock_stream(&self.shared_stream).stream = Some(stream);
+        self.shared_stream.lock().stream = Some(stream);
         match play_result {
             Err(error) => {
                 if let Some(device) = self.current_device.clone() {
@@ -626,7 +624,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             && fade_deadline.is_none()
         {
             *fade_deadline = Some(now + FADE_TIMEOUT);
-            if let Some(stream) = &lock_stream(&self.shared_stream).stream {
+            if let Some(stream) = &self.shared_stream.lock().stream {
                 stream.fade_out();
             }
         }
@@ -634,7 +632,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Passes on what the device reported, and returns why it is gone, if it is.
     fn check_for_loss(&mut self, now: Instant) -> Option<ConnectionError> {
-        let shared_stream = lock_stream(&self.shared_stream);
+        let shared_stream = self.shared_stream.lock();
         let stream = shared_stream.stream.as_ref()?;
         let mut loss = None;
         let is_waiting_for_user = stream.is_waiting_for_user();
@@ -705,7 +703,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         };
         match stream.stop() {
             Ok(graph_end) => {
-                lock_stream(&self.shared_stream).next_frame = S::resume_frame(&graph_end);
+                self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
                 self.state = ConnectionState::Closed(graph_end);
             }
             Err(error) => self.state = ConnectionState::Ended(error),
@@ -723,7 +721,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Returns `true` if the device that is open runs and has asked for something.
     fn has_responded(&self) -> bool {
-        let callback_count = lock_stream(&self.shared_stream)
+        let callback_count = self
+            .shared_stream
+            .lock()
             .stream
             .as_ref()
             .map(S::callback_count);
@@ -915,7 +915,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         match open_stream(graph_end, &self.config) {
             Ok((mut stream, config)) => {
                 stream.set_latency_offset(self.config.latency_offset);
-                lock_stream(&self.shared_stream).stream = Some(stream);
+                self.shared_stream.lock().stream = Some(stream);
                 for failed in &mut self.failed_devices {
                     if let Some(error) = failed.unreported_error.take()
                         && better_devices
@@ -959,7 +959,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 wait_until(|| stream.is_silent() || stream.is_closed());
             }
             let graph_end = stream.stop()?;
-            lock_stream(&self.shared_stream).next_frame = S::resume_frame(&graph_end);
+            self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
             self.state = ConnectionState::Closed(graph_end);
         }
         match self.take_state() {

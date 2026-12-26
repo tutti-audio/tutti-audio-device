@@ -31,6 +31,8 @@ tutti-buffers = { workspace = true }
 rubato = { version = "5.1.1", default-features = false }
 # The `Error` derive.
 thiserror = { workspace = true }
+# Locks that catch a wait on the audio thread.
+tutti-rt-lock = { workspace = true }
 # The fuse that keeps a panicked callback from being entered again.
 tutti-rt-panic = { workspace = true }
 # The counts that a backend adds to from any thread.
