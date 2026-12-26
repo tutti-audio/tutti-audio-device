@@ -468,11 +468,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) fn is_waiting_for_user(&self) -> bool {
-        matches!(self.state, ConnectionState::Running { .. })
-            && lock_stream(&self.shared_stream)
-                .stream
-                .as_ref()
-                .is_some_and(S::is_waiting_for_user)
+        lock_stream(&self.shared_stream)
+            .stream
+            .as_ref()
+            .is_some_and(S::is_waiting_for_user)
     }
 
     pub(crate) fn set_config(&mut self, config: ConnectionConfig, now: Instant) {

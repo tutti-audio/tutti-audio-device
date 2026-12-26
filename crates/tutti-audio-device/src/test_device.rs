@@ -255,22 +255,13 @@ impl TestDevice {
         self.lock_state().play_error = error.into();
     }
 
-    /// Holds its streams back from now on, as a browser does before the first click, or no longer
-    /// with `false`.
+    /// Lets no stream start from now on, as a browser does before the first click, or again with
+    /// `false`.
     ///
-    /// They then start with the next call of `play`.
+    /// A stream that was to play then starts with the next call of `play`, and one that plays goes
+    /// on. A browser also asks for its first buffers before the click, which this device does not.
     pub fn wait_for_user(&self, is_waiting: bool) {
-        let mut state = self.lock_state();
-        state.is_waiting_for_user = is_waiting;
-        for direction in [Direction::Output, Direction::Input] {
-            if let Some(stream) = state.find_stream(direction)
-                && is_waiting
-                && stream.is_playing
-            {
-                stream.is_playing = false;
-                stream.is_held_back = true;
-            }
-        }
+        self.lock_state().is_waiting_for_user = is_waiting;
     }
 
     /// Reports an error to the streams that are open, as the system does.
@@ -503,8 +494,9 @@ impl TestStream {
         if let Some(kind) = error {
             return Err(DeviceError::new(kind));
         }
-        stream.is_playing = is_playing && !is_waiting_for_user;
-        stream.is_held_back = is_playing && is_waiting_for_user;
+        let can_play = stream.is_playing || !is_waiting_for_user;
+        stream.is_held_back = is_playing && !can_play;
+        stream.is_playing = is_playing && can_play;
         Ok(())
     }
 }

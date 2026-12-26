@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::ChannelMap;
-use tutti_audio_device::tutti_graph::{Graph, NodeKey};
+use tutti_audio_device::tutti_graph::{Graph, NodeKey, SampleRate, Samples};
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
     ConnectionConfig, ConnectionEvent, GraphOutput, Output, OutputConnection, OutputDevice, Routing,
@@ -60,21 +60,51 @@ async fn a_page_without_a_click_waits_and_gives_the_renderer_back() {
     assert!(connection.stop().is_ok());
 }
 
-#[wasm_bindgen_test]
-async fn a_short_buffer_is_made_longer() {
+async fn play_first_buffers(rate: f64, buffer_size: Option<usize>) -> Output<f32> {
     let device = Device::default_output().unwrap();
-    let mut config = device.output_config(None).unwrap();
-    config.buffer_size = Some(tutti_audio_device::tutti_graph::Samples::new(128));
+    let mut config = device.output_config(SampleRate::new(rate)).unwrap();
+    config.buffer_size = buffer_size.map(Samples::new);
     let parts = Graph::<f32>::builder()
         .sample_rate(config.sample_rate)
         .build()
         .unwrap();
     let output = Output::open(&device, config, Routing::new(), parts.renderer).unwrap();
+    assert!(!output.is_waiting_for_user());
     output.play().unwrap();
     // The browser asks for both of its buffers before the click.
     while output.status().callbacks < 2 {
         sleep(Duration::from_millis(10)).await;
     }
+    output
+}
+
+#[wasm_bindgen_test]
+async fn a_short_buffer_is_made_longer() {
+    let output = play_first_buffers(48_000.0, Some(128)).await;
     assert_eq!(output.status().frames, 2 * 2048);
     assert!(output.is_waiting_for_user());
+    output.pause().unwrap();
+    assert!(!output.is_waiting_for_user());
+}
+
+#[wasm_bindgen_test]
+async fn a_buffer_lasts_as_long_at_a_higher_rate() {
+    let output = play_first_buffers(192_000.0, None).await;
+    assert_eq!(output.status().frames, 2 * 8192);
+}
+
+/// Chrome keeps each request until the click.
+#[wasm_bindgen_test]
+async fn the_browser_is_asked_once_before_the_click() {
+    let count = |code: &str| js_sys::Function::new_no_args(code).call0(&js_sys::global());
+    count(
+        "globalThis.requests = 0; const resume = AudioContext.prototype.resume; \
+         AudioContext.prototype.resume = function() { requests++; return resume.call(this); }",
+    )
+    .unwrap();
+    let output = play_first_buffers(48_000.0, None).await;
+    for _ in 0..10 {
+        output.play().unwrap();
+    }
+    assert_eq!(count("return requests").unwrap().as_f64(), Some(1.0));
 }

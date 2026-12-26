@@ -75,7 +75,8 @@ use web_time::Instant;
 ///
 /// Past that the renderer stays with the backend, which frees it on its own thread if it drops the
 /// callback later. Until then, dropping a [`Graph`](tutti_graph::Graph) that renders on several
-/// threads blocks. In a web page a drop does not wait.
+/// threads blocks. In a web page a drop does not wait, and frees the renderer unless the callback
+/// panicked.
 ///
 /// Use [`stop`](Self::stop) to get the renderer back instead.
 pub struct Output<F: Float> {
@@ -277,7 +278,9 @@ impl<F: Float> Output<F> {
 
     /// Returns the settings that the device was opened with.
     ///
-    /// They are those given to `open`, without the buffer size if the device refused it.
+    /// They are those given to `open`, without the buffer size if the device refused it. A device
+    /// that has only longer or shorter buffers takes the nearest, and this still says what was
+    /// asked for.
     #[must_use]
     pub const fn config(&self) -> StreamConfig {
         self.config
@@ -506,6 +509,8 @@ impl<F: Float> Output<F> {
     /// A web page has no sound before the user has clicked on it or pressed a key. Call
     /// [`play`](Self::play) again then, from the function that handles the click. The sound starts
     /// where the stream started, and nothing is missed. On the other systems it is always `false`.
+    ///
+    /// It is `false` before the first call of `play`.
     ///
     /// The device asks for no more sound meanwhile, which is not a
     /// [stall](crate::StallTimer).

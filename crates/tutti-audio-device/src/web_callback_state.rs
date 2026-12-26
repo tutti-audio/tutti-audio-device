@@ -5,9 +5,11 @@
 //! closure that cpal never drops, so here both sides share the state, and the control side takes it
 //! out.
 //!
-//! The callback runs on the page's only thread, so its lock is always free.
+//! The callback runs on the page's only thread, so the lock is free, except after a panic in the
+//! callback: that ends the callback with the lock. Nothing here waits for it, since a page cannot
+//! wait. The state is then lost.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 /// The control side's end.
 pub(crate) struct CallbackStateSender<S>(Arc<Mutex<Option<S>>>);
@@ -29,14 +31,19 @@ impl<S> CallbackStateSender<S> {
         if Arc::strong_count(&self.0) == 1 {
             return Err(state);
         }
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(state);
-        Ok(())
+        match self.0.try_lock() {
+            Ok(mut shared_state) => {
+                *shared_state = Some(state);
+                Ok(())
+            }
+            Err(_) => Err(state),
+        }
     }
 
     /// The state back, whether or not the backend still has the callback, which is silent from
-    /// then on. `None` when it was not sent or has been taken.
+    /// then on. `None` when it was not sent, has been taken, or the callback panicked.
     pub(crate) fn take_back(&mut self) -> Option<S> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        self.0.try_lock().ok()?.take()
     }
 }
 
@@ -87,6 +94,15 @@ mod tests {
         drop(state_sender);
         assert_eq!(Arc::strong_count(&state), 1);
         drop(state_receiver);
+    }
+
+    #[test]
+    fn nothing_waits_for_a_callback_that_ended_with_the_lock() {
+        let (mut state_sender, mut state_receiver) = callback_state_channel();
+        state_sender.send(7).unwrap();
+        let mut taken = Some(0);
+        state_receiver.with_state(|_| taken = state_sender.take_back());
+        assert_eq!(taken, None);
     }
 
     #[test]

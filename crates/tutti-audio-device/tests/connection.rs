@@ -538,13 +538,26 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
 #[test]
 fn waiting_for_the_user_does_not_count_towards_a_stall() {
     let a = device("a");
-    let mut app = start_app(&[&a], ConnectionConfig::new());
-    app.run(ms(1_500), &[]);
     a.wait_for_user(true);
-    app.run(ms(1_500), &[]);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(10_000), &[]);
     a.wait_for_user(false);
-    assert_eq!(app.run(ms(1_500), &[]), [""; 0]);
+    app.run(ms(1_500), &[]);
     assert_eq!(a.open_count(), 1);
+}
+
+#[test]
+fn a_click_during_the_fade_does_not_bring_the_sound_back() {
+    let (a, b) = (device("a"), device("b"));
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(1_000), &[]);
+    app.devices.lock().unwrap().insert(0, b.clone());
+    app.connection.reopen(app.now);
+    a.wait_for_user(false);
+    // Much less than the longest time that a fade may take.
+    app.run(ms(100), &[&a, &b]);
+    assert_eq!(app.device_name(), Some("b"));
 }
 
 #[test]

@@ -103,6 +103,14 @@ impl<F: Float> InputConnection<F> {
         self.connection.next_event()
     }
 
+    /// Returns `true` while the browser holds the recording back until the user does something.
+    ///
+    /// It is as for [`OutputConnection`](crate::OutputConnection::is_waiting_for_user).
+    #[must_use]
+    pub fn is_waiting_for_user(&self) -> bool {
+        self.connection.is_waiting_for_user()
+    }
+
     /// Returns the device that is open.
     #[must_use]
     pub const fn device(&self) -> Option<&OpenDevice> {
