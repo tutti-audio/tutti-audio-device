@@ -58,8 +58,8 @@ pub struct StreamConfig {
 ///
 /// # Examples
 ///
-/// A device without hardware, which throws the sound away. It asks for 10 ms at a time, on a thread
-/// of its own:
+/// A device without hardware, which throws the sound away, as [`SilentDevice`](crate::SilentDevice)
+/// does. It asks for 10 ms at a time, on a thread of its own:
 ///
 /// ```
 /// use std::sync::Arc;

@@ -11,6 +11,7 @@ into a graph. An audio graph is a set of sound generators and effects wired toge
 * Feed a microphone or line input into the graph.
 * Find out when a device is gone, and carry on with another one.
 * Measure the delay and the glitches, and line up what is on screen with what is heard.
+* Run without a sound card, and test without one.
 * Support a new kind of device by implementing two small traits.
 
 The sound cards of Linux, macOS, Windows and web browsers are in
