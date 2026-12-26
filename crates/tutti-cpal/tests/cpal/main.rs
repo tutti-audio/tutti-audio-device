@@ -2,6 +2,7 @@
 
 mod config;
 mod events;
+mod fade;
 mod fake;
 mod formats;
 mod input;

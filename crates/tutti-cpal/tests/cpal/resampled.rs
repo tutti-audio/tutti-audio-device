@@ -338,9 +338,10 @@ fn a_stream_opened_with_the_renderer_goes_on() {
     let routing = Routing::new().connect(speaker(), 0, 0);
     let fake = Fake::new();
     let output = Output::open(&fake.device(), config(1), routing, renderer).unwrap();
-    let mut buffer = [0.0_f32; 1];
+    // Past the fade, which is 240 frames.
+    let mut buffer = [0.0_f32; 241];
     fake.output(&mut buffer, Duration::ZERO, Duration::ZERO);
-    assert_eq!(buffer, [480.0 / 1_048_576.0]);
+    assert_eq!(buffer[240], 720.0 / 1_048_576.0);
     drop(output);
 }
 

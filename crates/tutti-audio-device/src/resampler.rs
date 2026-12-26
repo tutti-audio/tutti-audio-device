@@ -1,5 +1,6 @@
 //! Conversion from the graph's sample rate to the device's, and the other way round.
 
+use crate::fade::{Ramp, faded};
 use crate::routing::Connection;
 use rubato::audioadapter_buffers::direct::SequentialSliceOfVecs;
 use rubato::{
@@ -196,11 +197,25 @@ pub(crate) struct Channels<'a, F> {
 
 impl<F: Float> Channels<'_, F> {
     /// Copies `values`, which start at frame `offset`, if they are those of a source.
-    pub(crate) fn write(&mut self, key: NodeKey, channel: usize, offset: usize, values: &[F]) {
+    ///
+    /// If they are faded, `fade` is the fade of the callback and the frame of it that they start
+    /// at.
+    pub(crate) fn write(
+        &mut self,
+        key: NodeKey,
+        channel: usize,
+        offset: usize,
+        values: &[F],
+        fade: Option<(Ramp, usize)>,
+    ) {
         let source = (key, channel);
         if let Some(index) = self.sources.iter().position(|other| *other == source) {
             let start = self.start + offset;
-            self.input[index][start..start + values.len()].copy_from_slice(values);
+            let input = &mut self.input[index][start..start + values.len()];
+            match fade {
+                Some((ramp, start)) => faded(values, input, ramp, start),
+                None => input.copy_from_slice(values),
+            }
         }
     }
 }
@@ -274,8 +289,8 @@ impl<F: Float> InputResampler<F> {
         Duration::from_secs_f64((self.left as f64 + self.delay - ahead) / self.rate.get())
     }
 
-    /// Converts the next `frames` of the device, at most [`MAX_INPUT`], which `record` writes to the
-    /// slice it gets for each channel. Returns the inlet's frames of each channel, and how many
+    /// Converts the next `frames` of the device, at most [`MAX_INPUT`], which `record` writes to
+    /// the slice it gets for each channel. Returns the inlet's frames of each channel, and how many
     /// they are.
     pub(crate) fn process(
         &mut self,

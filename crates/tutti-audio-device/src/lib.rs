@@ -46,7 +46,8 @@
 //! rate, use [`Input::open_resampled`].
 //!
 //! **To move to another device**, call [`Output::stop`], which returns the renderer, and open a
-//! new `Output` with it. If opening fails, the [`OpenError`] gives the renderer back too.
+//! new `Output` with it. Call [`Output::fade_out`] first, so that the sound does not
+//! click. If opening fails, the [`OpenError`] gives the renderer back too.
 //!
 //! **To find out that a device is gone**, read [`Output::next_event`], which returns an
 //! [`Event`]. Add a [`StallTimer`] for audio systems that stop without saying so. To be woken
@@ -84,6 +85,7 @@ compile_error!(
 mod device;
 mod error;
 mod events;
+mod fade;
 mod guard;
 mod home;
 mod id;

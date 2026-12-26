@@ -3,7 +3,7 @@
 use bytemuck::{Pod, Zeroable};
 use std::cell::Cell;
 use std::time::Duration;
-use tutti_graph::{Frame, SampleRate, Samples};
+use tutti_graph::{Frame, SampleRate, Samples, Seconds};
 use tutti_rt_seqlock::{SeqLockReader, SeqLockWriter};
 use web_time::Instant;
 
@@ -53,7 +53,8 @@ use web_time::Instant;
 pub struct Status {
     /// The number of callbacks started.
     pub callbacks: u64,
-    /// The number of frames those callbacks asked for.
+    /// The number of frames those callbacks asked for, without the silent ones after
+    /// [`Output::fade_out`](crate::Output::fade_out).
     pub frames: u64,
     /// The number of the first frame after the newest callback's. Nothing from it on is rendered.
     pub next_frame: Frame,
@@ -99,9 +100,19 @@ pub struct Status {
     pub latency: Option<Duration>,
     /// From the newest callback with a playback time.
     heard: Option<Anchor>,
+    /// Whether the graph renders nothing after `next_frame`, since the sound was faded out.
+    is_stopped: bool,
+    /// The first frame since the stream was opened, or since the sound was faded out.
+    start_frame: Frame,
 }
 
 impl Status {
+    /// Moves the times by `offset`, by which the latency is longer than the backend reported.
+    pub(crate) fn add_latency(&mut self, offset: Seconds) {
+        self.latency = self.latency.map(|latency| longer(latency, offset));
+        self.heard = self.heard.and_then(|heard| heard.moved(offset));
+    }
+
     /// Returns the first frame at which a change sent now can still take effect.
     ///
     /// Use it to schedule a change to a transport (the graph's play position and tempo).
@@ -147,7 +158,8 @@ impl Status {
     /// [`Instant`] cannot hold.
     ///
     /// A stream that has stalled does not move this on, so for a frame far past
-    /// [`next_frame`](Self::next_frame) the answer is a guess.
+    /// [`next_frame`](Self::next_frame) the answer is a guess. After
+    /// [`Output::fade_out`](crate::Output::fade_out) it is `None` for a frame that is not rendered.
     ///
     /// # Examples
     ///
@@ -163,13 +175,18 @@ impl Status {
     /// ```
     #[must_use]
     pub fn instant_of(&self, frame: Frame) -> Option<Instant> {
+        if self.is_stopped && frame > self.next_frame {
+            return None;
+        }
         self.heard?.instant_of(frame)
     }
 
     /// Returns the frame heard at time `at`, to the nearest frame.
     ///
     /// It is the reverse of [`instant_of`](Self::instant_of), and also returns `None` for a time
-    /// before frame 0 is heard.
+    /// before frame 0 is heard. After [`Output::fade_out`](crate::Output::fade_out) it stays at the
+    /// frame where the sound ended, until the next one is heard. In a stream that goes on with a
+    /// graph from another one, it begins with that graph's next frame.
     ///
     /// # Examples
     ///
@@ -184,7 +201,17 @@ impl Status {
     /// ```
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
-        self.heard?.frame_at(at)
+        let frame = self.heard?.frame_at(at);
+        if self.start_frame == Frame::ZERO && !self.is_stopped {
+            return frame;
+        }
+        // Until the first frame is heard, the sound stands where it ended.
+        let frame = frame.unwrap_or(self.start_frame).max(self.start_frame);
+        Some(if self.is_stopped {
+            frame.min(self.next_frame)
+        } else {
+            frame
+        })
     }
 }
 
@@ -240,6 +267,13 @@ pub struct InputStatus {
 }
 
 impl InputStatus {
+    /// Moves the times by `offset`, by which the latency is longer than the backend reported.
+    pub(crate) fn add_latency(&mut self, offset: Seconds) {
+        self.latency = self.latency.map(|latency| longer(latency, offset));
+        // A longer latency means that a frame was recorded earlier.
+        self.captured = self.captured.and_then(|captured| captured.moved(-offset));
+    }
+
     /// Returns when `frame` was recorded.
     ///
     /// The time is worked out from the newest callback that came with a capture time, at the
@@ -331,6 +365,17 @@ impl Anchor {
         Some(Self { frame, at, rate })
     }
 
+    /// The anchor of the same frame, `offset` later.
+    fn moved(self, offset: Seconds) -> Option<Self> {
+        let apart = Duration::try_from_secs_f64(offset.get().abs()).unwrap_or_default();
+        let at = if offset.get() < 0.0 {
+            self.at.checked_sub(apart)
+        } else {
+            self.at.checked_add(apart)
+        };
+        Some(Self { at: at?, ..self })
+    }
+
     fn instant_of(self, frame: Frame) -> Option<Instant> {
         let frames = frame.get().abs_diff(self.frame);
         let apart = Duration::from_secs_f64(frames as f64 / self.rate.get());
@@ -364,6 +409,10 @@ pub(crate) struct Counts {
     rendered: u64,
     min_callback: u64,
     max_callback: u64,
+    /// 1 if the graph renders nothing more, since the sound was faded out.
+    is_stopped: u64,
+    /// The first frame since the stream was opened, or since the sound was faded out.
+    start_frame: u64,
     busy_nanos: u64,
     peak_load: f64,
     over_budget: u64,
@@ -385,6 +434,8 @@ impl Counts {
             rendered: frame,
             min_callback: buffer as u64,
             max_callback: buffer as u64,
+            is_stopped: 0,
+            start_frame: frame,
             latency_nanos: NONE,
             playback_nanos: NONE,
             ..Self::zeroed()
@@ -395,6 +446,8 @@ impl Counts {
 /// The callback's side: the counts it adds to and the cell it publishes them in.
 pub(crate) struct Tally {
     counts: Counts,
+    /// Whether the sizes in `counts` are those of a callback, not the expected ones.
+    has_size: bool,
     cell: SeqLockWriter<Counts>,
 }
 
@@ -432,40 +485,65 @@ impl<C: Pod> Readings<C> {
 pub(crate) fn tally(rate: SampleRate, frame: u64, buffer: usize) -> (Tally, Readings) {
     let counts = Counts::before_first(frame, buffer);
     let (cell, readings) = Readings::of(counts, rate);
-    (Tally { counts, cell }, readings)
+    let tally = Tally {
+        counts,
+        has_size: false,
+        cell,
+    };
+    (tally, readings)
+}
+
+/// How long the callback is that a [`Tally`] counts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CallbackSize {
+    /// All of its frames are rendered. One as long can have up to `max`.
+    Whole { max: usize },
+    /// The sound ends in it, or ended before.
+    Cut,
 }
 
 impl Tally {
-    /// A callback for `frames` frames of the graph starts, of which one as long can have up to
-    /// `max_frames`, the renderer being at `frame`, `latency` before
-    /// it is heard at `playback` on the stream's clock; `None` when the backend states a
+    /// A callback for `frames` frames of the graph starts, the renderer being at `frame`, `latency`
+    /// before it is heard at `playback` on the stream's clock; `None` when the backend states a
     /// playback time before the callback's. Publishes before anything renders.
+    ///
     pub(crate) fn start(
         &mut self,
         frame: u64,
         frames: usize,
-        max_frames: usize,
+        callback: CallbackSize,
         timing: Option<(Duration, Duration)>,
     ) {
         let counts = &mut self.counts;
         let size = frames as u64;
-        if size > 0 {
-            if counts.frames == 0 {
-                counts.min_callback = size;
-                counts.max_callback = max_frames as u64;
-            } else {
+        if let CallbackSize::Whole { max } = callback
+            && size > 0
+        {
+            let max = max as u64;
+            if self.has_size {
                 counts.min_callback = counts.min_callback.min(size);
-                counts.max_callback = counts.max_callback.max(max_frames as u64);
+                counts.max_callback = counts.max_callback.max(max);
+            } else {
+                (counts.min_callback, counts.max_callback) = (size, max);
             }
+            self.has_size = true;
         }
+        // Without a new frame there is nothing to say about when frames are heard.
+        let is_stopped = matches!(callback, CallbackSize::Cut);
+        if counts.is_stopped != 0 && !is_stopped && size > 0 {
+            counts.start_frame = frame;
+        }
+        counts.is_stopped = u64::from(is_stopped);
         counts.callbacks += 1;
         counts.frames += size;
         counts.next_frame = frame + size;
         counts.latency_nanos = NONE;
         if let Some((latency, playback)) = timing {
             counts.latency_nanos = nanos(latency);
-            counts.timed_frame = frame;
-            counts.playback_nanos = nanos(playback);
+            if !is_stopped || size > 0 {
+                counts.timed_frame = frame;
+                counts.playback_nanos = nanos(playback);
+            }
         }
         self.cell.write(*counts);
     }
@@ -521,6 +599,8 @@ impl Readings {
             latency: (counts.latency_nanos != NONE)
                 .then(|| Duration::from_nanos(counts.latency_nanos)),
             heard,
+            is_stopped: counts.is_stopped != 0,
+            start_frame: Frame::new(counts.start_frame),
         }
     }
 }
@@ -616,6 +696,17 @@ impl Readings<InputCounts> {
     }
 }
 
+/// `time` and `offset` together, or zero if that is less.
+pub(crate) fn longer(time: Duration, offset: Seconds) -> Duration {
+    // An offset that no `Duration` can hold is no offset.
+    let apart = Duration::try_from_secs_f64(offset.get().abs()).unwrap_or_default();
+    if offset.get() < 0.0 {
+        time.saturating_sub(apart)
+    } else {
+        time.saturating_add(apart)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The arithmetic of times and load, over constructed times.
@@ -639,7 +730,7 @@ mod tests {
 
         // Frame 1000 is heard at 530 ms on the stream's clock, 30 ms after the callback.
         let timing = (Duration::from_millis(30), Duration::from_millis(530));
-        tally.start(1000, 480, 480, Some(timing));
+        tally.start(1000, 480, CallbackSize::Whole { max: 480 }, Some(timing));
         // Read when the stream's clock is at 510 ms: 20 ms before the frame is heard.
         let status = read(&readings, 510, now);
         let ms = Duration::from_millis;
@@ -649,12 +740,24 @@ mod tests {
         assert_eq!(status.instant_of(Frame::new(520)), Some(now + ms(10)));
         assert_eq!(status.frame_at(now + ms(20)), Some(Frame::new(1000)));
         assert_eq!(status.frame_at(now + ms(30)), Some(Frame::new(1480)));
-        assert_eq!(status.frame_at(now), Some(Frame::new(40)));
-        // Before frame 0.
-        assert_eq!(status.frame_at(now - ms(5)), None);
+        // The frames before it were heard from another stream, so it stands there until then.
+        assert_eq!(status.frame_at(now), Some(Frame::new(1000)));
+        assert_eq!(status.frame_at(now - ms(50)), Some(Frame::new(1000)));
         // Read after the frame was heard.
         let status = read(&readings, 540, now);
         assert_eq!(status.instant_of(Frame::new(1000)), Some(now - ms(10)));
+    }
+
+    #[test]
+    fn no_frame_is_heard_before_the_first_one() {
+        let (mut tally, readings) = tally(RATE, 0, 480);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let whole = CallbackSize::Whole { max: 480 };
+        tally.start(0, 480, whole, Some((ms(30), ms(530))));
+        let status = read(&readings, 510, now);
+        assert_eq!(status.frame_at(now), None);
+        assert_eq!(status.frame_at(now + ms(20)), Some(Frame::new(0)));
     }
 
     #[test]
@@ -662,7 +765,7 @@ mod tests {
         let (mut tally, readings) = tally(RATE, 1000, 480);
         let now = Instant::now();
         assert_eq!(read(&readings, 0, now).rendered, Frame::new(1000));
-        tally.start(1000, 480, 480, None);
+        tally.start(1000, 480, CallbackSize::Whole { max: 480 }, None);
         let status = read(&readings, 0, now);
         assert_eq!(status.rendered, Frame::new(1000));
         assert_eq!(status.next_frame, Frame::new(1480));
@@ -675,8 +778,13 @@ mod tests {
         let (mut tally, readings) = tally(RATE, 0, 480);
         let now = Instant::now();
         let ms = Duration::from_millis;
-        tally.start(0, 480, 480, Some((ms(10), ms(100))));
-        tally.start(480, 480, 480, None);
+        tally.start(
+            0,
+            480,
+            CallbackSize::Whole { max: 480 },
+            Some((ms(10), ms(100))),
+        );
+        tally.start(480, 480, CallbackSize::Whole { max: 480 }, None);
         let status = read(&readings, 100, now);
         assert_eq!(status.latency, None);
         assert_eq!(status.instant_of(Frame::new(480)), Some(now + ms(10)));

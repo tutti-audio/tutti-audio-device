@@ -73,9 +73,19 @@ pub(crate) fn graph(
     signal: Signal,
     mode: RenderMode,
 ) -> (Renderer<f32>, Graph<f32>) {
+    graph_in_blocks(map, signal, mode, BLOCK)
+}
+
+/// As [`graph`], with a largest block of `block` frames.
+pub(crate) fn graph_in_blocks(
+    map: ChannelMap,
+    signal: Signal,
+    mode: RenderMode,
+    block: usize,
+) -> (Renderer<f32>, Graph<f32>) {
     let parts = Graph::<f32>::builder()
         .sample_rate(SampleRate::HZ_48000)
-        .max_block(MaxBlock::new(Samples::new(BLOCK)).unwrap())
+        .max_block(MaxBlock::new(Samples::new(block)).unwrap())
         .mode(mode)
         .workers(0)
         .build()
