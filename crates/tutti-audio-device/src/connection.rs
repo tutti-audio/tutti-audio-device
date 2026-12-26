@@ -914,7 +914,6 @@ fn wait_until(condition: impl Fn() -> bool) {
 impl<S: DeviceStream> Drop for Connection<S> {
     fn drop(&mut self) {
         // Not left to a clock, which can live longer.
-        let stream = lock(&self.shared).stream.take();
-        drop(stream);
+        drop(take_stream(&self.shared));
     }
 }

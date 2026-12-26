@@ -407,8 +407,11 @@ fn a_clock_does_not_keep_a_device_open() {
     let mut rig = rig(&[&a], ConnectionConfig::new());
     rig.run(ms(100), &[&a]);
     let clock = rig.connection.clock();
+    let rendered = clock.rendered();
+    assert!(rendered > Frame::new(0));
     drop(rig);
     assert!(a.opened_output().is_none() && clock.status().is_none());
+    assert_eq!(clock.rendered(), rendered, "it does not go back");
 }
 
 #[test]
