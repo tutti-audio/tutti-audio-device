@@ -6,6 +6,7 @@ use std::time::Duration;
 use tutti_graph::{Frame, SampleRate, Samples, Seconds};
 use tutti_nodes_inlet::InletPosition;
 use tutti_rt_seqlock::{SeqLockReader, SeqLockWriter};
+use tutti_units::SampleSpan;
 use web_time::Instant;
 
 /// Counts and timings of an output stream, from [`Output::status`](crate::Output::status).
@@ -354,9 +355,7 @@ impl InputStatus {
         if position.input.get() < self.accepted_before as f64 {
             return None;
         }
-        let input_distance = recorded as f64 - position.input.get();
-        let frame = position.output.get() as f64 + input_distance / position.ratio.get();
-        (frame >= 0.0).then(|| Frame::new(frame.round() as u64))
+        position.output_at(SampleSpan::clamped(recorded as f64))
     }
 }
 
@@ -743,7 +742,6 @@ mod tests {
 
     use super::*;
     use tutti_nodes_inlet::ClockRatio;
-    use tutti_units::SampleSpan;
 
     const RATE: SampleRate = SampleRate::HZ_48000;
 
@@ -869,6 +867,8 @@ mod tests {
             output: Frame::new(500_000),
             input: SampleSpan::clamped(100_100.0),
             ratio: ClockRatio::clamped(1.001),
+            first_input: SampleSpan::NEUTRAL,
+            end_input: None,
         };
         let frame_after = |frames: f64| {
             let at = now + Duration::from_secs_f64(frames / RATE.get());
