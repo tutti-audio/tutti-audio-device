@@ -68,6 +68,30 @@ impl Routing {
             })
     }
 
+    /// Creates a routing that plays graph output `key` on the device channels `to`: its channel 0 on
+    /// the first of them, its channel 1 on the second, and so on.
+    ///
+    /// Use it for an audio interface with many outputs, whose user says where the speakers are.
+    ///
+    /// # Examples
+    ///
+    /// A stereo output on the outputs that an interface labels 3 and 4:
+    ///
+    /// ```
+    /// use tutti_audio_device::Routing;
+    /// use tutti_audio_device::tutti_graph::NodeKey;
+    ///
+    /// let routing = Routing::to_channels(NodeKey::new(1), &[2, 3]);
+    /// ```
+    #[must_use]
+    pub fn to_channels(key: NodeKey, to: &[u16]) -> Self {
+        // A device has at most `u16::MAX` channels, so `resolve` refuses a longer list.
+        let channels = (0..=u16::MAX).zip(to);
+        channels.fold(Self::new(), |routing, (from, &to)| {
+            routing.connect(key, from, to)
+        })
+    }
+
     /// Creates a routing that plays graph output `key` with `channels` on a device with the
     /// channels `device`, each on the speaker of its name. Returns `None` if the device has no
     /// place for one.

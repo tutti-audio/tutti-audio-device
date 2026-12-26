@@ -22,9 +22,10 @@ fn the_renderer_that_comes_back_plays_on_from_its_frame() {
     let fake = Fake::new();
     let output = Output::open(&fake.device(), config(1), front(), renderer).unwrap();
     assert_eq!(output.status().next_frame, Frame::new(100));
-    let mut buffer = [0.0_f32; 2];
+    // Past the fade, which is 240 frames.
+    let mut buffer = [0.0_f32; 242];
     fake.output(&mut buffer, Duration::ZERO, Duration::ZERO);
-    assert_eq!(buffer, [100.0 / 1_048_576.0, 101.0 / 1_048_576.0]);
+    assert_eq!(buffer[240..], [340.0 / 1_048_576.0, 341.0 / 1_048_576.0]);
 }
 
 #[test]

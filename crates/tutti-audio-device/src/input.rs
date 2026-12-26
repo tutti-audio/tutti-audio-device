@@ -12,7 +12,7 @@ use crate::{
 };
 use std::time::Duration;
 use tutti_buffers::{Interleaved, Sample};
-use tutti_graph::{Float, SampleRate};
+use tutti_graph::{Float, SampleRate, Seconds};
 use tutti_nodes_inlet::InletWriter;
 use tutti_rt_notify::Notifier;
 use tutti_rt_scope::RealtimeScope;
@@ -90,6 +90,7 @@ pub struct Input<F: Float> {
     events: Events,
     /// The frames the writer had accepted when the stream took it.
     before: u64,
+    latency_offset: Seconds,
 }
 
 impl<F: Float> core::fmt::Debug for Input<F> {
@@ -249,6 +250,7 @@ impl<F: Float> Input<F> {
             readings,
             events,
             before,
+            latency_offset: Seconds::new(0.0),
         })
     }
 
@@ -295,6 +297,7 @@ impl<F: Float> Input<F> {
     #[must_use]
     pub fn status(&self) -> InputStatus {
         let mut status = self.readings.read(self.stream.now(), Instant::now());
+        status.add_latency(self.latency_offset);
         status.xruns = self.events.xruns();
         status.events_lost = self.events.events_lost();
         status.before = self.before;
@@ -332,6 +335,29 @@ impl<F: Float> Input<F> {
     pub fn with_notify(self, notifier: Notifier) -> Self {
         self.events.notify_with(notifier);
         self
+    }
+
+    /// Corrects the delay that the device states, by adding `offset` to it.
+    ///
+    /// Devices often state a delay that is too short, because they leave out a part of their own. A
+    /// recording that is placed by it then lands late. Let the user set this if they notice it. It
+    /// can be negative, for a device that states too much.
+    ///
+    /// It changes [`InputStatus::latency`] and the times of an [`InputStatus`], from the next one
+    /// on, and no sound. It is zero at first.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::Input;
+    /// use tutti_audio_device::tutti_graph::Seconds;
+    ///
+    /// fn correct(input: &mut Input<f32>, milliseconds: f64) {
+    ///     input.set_latency_offset(Seconds::new(milliseconds / 1000.0));
+    /// }
+    /// ```
+    pub fn set_latency_offset(&mut self, offset: Seconds) {
+        self.latency_offset = offset;
     }
 
     /// Stops the stream and returns the writer, so that another stream can be opened with it.

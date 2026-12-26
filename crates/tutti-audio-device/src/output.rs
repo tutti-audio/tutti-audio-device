@@ -1,18 +1,19 @@
 //! A graph playing on an output device.
 
 use crate::events::{self, Events, Reporter};
+use crate::fade::{self, Fade, FadeControl, Ramp, faded};
 use crate::guard::Guard;
 use crate::home::{self, Home, Lodging};
 use crate::resampler::{MAX_FRAMES, Resampler};
 use crate::routing::Connection;
-use crate::status::{self, Readings, Status, Tally};
+use crate::status::{self, CallbackSize, Readings, Status, Tally};
 use crate::{
     DeviceError, DeviceErrorKind, Event, OpenError, OpenErrorKind, OutputDevice, Routing,
     StopError, Stream, StreamConfig,
 };
 use std::time::Duration;
 use tutti_buffers::{Planes, Sample};
-use tutti_graph::{Float, NodeKey, RenderMode, Renderer, SampleRate, Samples};
+use tutti_graph::{Float, NodeKey, RenderMode, Renderer, SampleRate, Samples, Seconds};
 use tutti_rt_notify::Notifier;
 use tutti_rt_scope::RealtimeScope;
 use web_time::Instant;
@@ -84,6 +85,8 @@ pub struct Output<F: Float> {
     home: Home<Render<F>>,
     readings: Readings,
     events: Events,
+    fade: FadeControl,
+    latency_offset: Seconds,
 }
 
 impl<F: Float> core::fmt::Debug for Output<F> {
@@ -234,12 +237,16 @@ impl<F: Float> Output<F> {
             None => graph.max_block().samples().get(),
         };
         let (tally, readings) = status::tally(rate, renderer.frames_rendered(), buffer);
+        let is_cut = renderer.frames_rendered() > 0;
+        let (fade_control, fade) = fade::channel(rate.get(), is_cut);
         let render = Render {
             renderer,
             connections,
             width: config.channels.channels().count(),
             rate: config.sample_rate.get(),
+            graph_rate: rate.get(),
             resampler,
+            fade,
             tally,
             guard: Guard::new(),
         };
@@ -256,6 +263,8 @@ impl<F: Float> Output<F> {
             home,
             readings,
             events,
+            fade: fade_control,
+            latency_offset: Seconds::new(0.0),
         })
     }
 
@@ -277,6 +286,7 @@ impl<F: Float> Output<F> {
     #[must_use]
     pub fn status(&self) -> Status {
         let mut status = self.readings.read(self.stream.now(), Instant::now());
+        status.add_latency(self.latency_offset);
         status.xruns = self.events.xruns();
         status.events_lost = self.events.events_lost();
         status
@@ -357,7 +367,75 @@ impl<F: Float> Output<F> {
         self
     }
 
+    /// Corrects the delay that the device states, by adding `offset` to it.
+    ///
+    /// Devices often state a delay that is too short, because they leave out a part of their own.
+    /// What the app shows with the sound is then early, and a recording lands late. Let the user set
+    /// this if they notice it. It can be negative, for a device that states too much.
+    ///
+    /// It changes [`Status::latency`] and the times of a [`Status`], from the next one on, and no
+    /// sound. It is zero at first.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::Output;
+    /// use tutti_audio_device::tutti_graph::Seconds;
+    ///
+    /// fn correct(output: &mut Output<f32>, milliseconds: f64) {
+    ///     output.set_latency_offset(Seconds::new(milliseconds / 1000.0));
+    /// }
+    /// ```
+    pub fn set_latency_offset(&mut self, offset: Seconds) {
+        self.latency_offset = offset;
+    }
+
+    /// Fades the sound out over 5 ms, so that it does not click where it ends.
+    ///
+    /// Call it before [`stop`](Self::stop), [`pause`](Self::pause) or a drop, and wait until
+    /// [`is_silent`](Self::is_silent) returns `true`. [`play`](Self::play) fades the sound in again.
+    ///
+    /// The graph stops where the sound does, even if the stream goes on, and changes to the graph
+    /// wait too. The next stream, or `play`, continues from there.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::{thread, time::{Duration, Instant}};
+    /// use tutti_audio_device::{Output, StopError};
+    /// use tutti_audio_device::tutti_graph::Renderer;
+    ///
+    /// fn close(output: Output<f32>) -> Result<Renderer<f32>, StopError> {
+    ///     output.fade_out();
+    ///     // A device that is gone would never get there.
+    ///     let end = Instant::now() + Duration::from_millis(500);
+    ///     while !output.is_silent() && Instant::now() < end {
+    ///         thread::sleep(Duration::from_millis(1));
+    ///     }
+    ///     output.stop()
+    /// }
+    /// ```
+    pub fn fade_out(&self) {
+        self.fade.want_silence(true);
+    }
+
+    /// Returns `true` once the sound has [faded out](Self::fade_out) and the last of it was heard.
+    ///
+    /// It goes by the delay that the device states and by the
+    /// [offset](Self::set_latency_offset) to it. If the device states none, it counts as zero, and
+    /// the end of the fade can still be on its way to the speaker. It stays `false` if the device does not ask for
+    /// sound, because it is gone or was not started, so do not wait for it without an end.
+    #[must_use]
+    pub fn is_silent(&self) -> bool {
+        let silent_from = self.fade.silent_from();
+        silent_from
+            .is_some_and(|time| self.stream.now() >= status::longer(time, self.latency_offset))
+    }
+
     /// Stops the stream and returns the renderer, so that another stream can be opened with it.
+    ///
+    /// The sound ends at once, with a click if it is loud. To avoid that, [fade
+    /// out](Self::fade_out) first. The next stream fades in by itself.
     ///
     /// Use this to move to another device, or to start again after [`Event::Lost`]. It waits for
     /// the backend as [dropping an `Output`](Self#dropping-it) does. The `unplug` example reopens a
@@ -393,16 +471,27 @@ impl<F: Float> Output<F> {
 
     /// Starts or resumes playing.
     ///
+    /// The sound fades in over 5 ms if the graph has rendered frames before this stream, or was
+    /// [faded out](Self::fade_out). A graph that starts at its first frame is not faded.
+    ///
     /// See [`pause`](Self::pause) for an example.
     ///
     /// # Errors
     ///
     /// Returns the backend's error if it cannot start the stream.
     pub fn play(&self) -> Result<(), DeviceError> {
-        self.stream.play()
+        let was_wanted = self.fade.want_silence(false);
+        let played = self.stream.play();
+        if played.is_err() {
+            self.fade.want_silence(was_wanted);
+        }
+        played
     }
 
     /// Pauses playing; [`play`](Self::play) resumes it.
+    ///
+    /// The sound ends at once, with a click if it is loud. To avoid that, [fade
+    /// out](Self::fade_out) first.
     ///
     /// # Errors
     ///
@@ -438,8 +527,10 @@ struct Render<F: Float> {
     width: usize,
     /// The device's sample rate.
     rate: f64,
+    graph_rate: f64,
     /// If the device has another sample rate than the graph.
     resampler: Option<Resampler<F>>,
+    fade: Fade,
     tally: Tally,
     guard: Guard,
 }
@@ -459,14 +550,16 @@ impl<F: Float> Render<F> {
             connections,
             width,
             rate,
+            graph_rate,
             resampler,
+            fade,
             tally,
             guard,
         } = self;
         let width = (*width).max(1);
         let device_frames = data.len() / width;
         // The frames of the graph, the most there can be in such a callback, and their delay.
-        let (frames, max_frames, delay) = match resampler {
+        let (asked, max_frames, delay) = match resampler {
             Some(resampler) => (
                 resampler.frames(device_frames),
                 resampler.max_frames(device_frames),
@@ -474,38 +567,57 @@ impl<F: Float> Render<F> {
             ),
             None => (device_frames, device_frames, Duration::ZERO),
         };
+        // While the sound fades out, only the frames before its end are rendered.
+        let (frames, ramp) = fade.next(asked, |frame| {
+            let after = Duration::from_secs_f64(frame as f64 / *graph_rate);
+            let start = time.heard.max(time.called);
+            start.saturating_add(delay).saturating_add(after)
+        });
         // A time of being heard before the callback's own is no time.
         let timing = time
             .heard
             .checked_sub(time.called)
             .map(|latency| (latency + delay, time.heard.saturating_add(delay)));
+        let size = if frames == asked && !fade.has_ended() {
+            CallbackSize::Whole { max: max_frames }
+        } else {
+            CallbackSize::Cut
+        };
         // Before anything renders, so that a reading never names a frame already claimed.
-        tally.start(renderer.frames_rendered(), frames, max_frames, timing);
+        tally.start(renderer.frames_rendered(), frames, size, timing);
         let (mut clipped, mut unrouted) = (0, 0);
         guard.run(data, to_device(T::SILENCE), report, |data| {
             let mut routed = Routed::new(connections, renderer);
             let Some(resampler) = resampler else {
                 renderer.render(Samples::new(frames), |offset, key, planes| {
                     let block = &mut data[offset.get() * width..];
+                    let fade = ramp.map(|ramp| (ramp, offset.get()));
                     routed.block(offset, key, planes, |connection, plane| {
-                        clipped += write(plane, block, width, connection.to, to_device);
+                        clipped += write(plane, fade, block, width, connection.to, to_device);
                     });
                 });
                 unrouted = routed.missing(frames);
                 return;
             };
+            let mut rendered = 0;
             for data in data.chunks_mut(MAX_FRAMES * width) {
-                resampler.process(data.len() / width, |frames, channels| {
-                    renderer.render(Samples::new(frames), |offset, key, planes| {
+                resampler.process(data.len() / width, |wanted, channels| {
+                    // After the end the filter gets silence, until the last of the sound is through.
+                    let count = wanted.min(frames - rendered);
+                    let start = rendered;
+                    renderer.render(Samples::new(count), |offset, key, planes| {
+                        let offset_in_callback = start + offset.get();
+                        let fade = ramp.map(|ramp| (ramp, offset_in_callback));
                         routed.block(offset, key, planes, |connection, plane| {
-                            channels.write(key, connection.from, offset.get(), plane);
+                            channels.write(key, connection.from, offset.get(), plane, fade);
                         });
                     });
-                    unrouted += routed.missing(frames);
+                    unrouted += routed.missing(count);
+                    rendered += count;
                 });
                 for connection in connections.iter() {
                     let values = resampler.output(connection);
-                    clipped += write(values, data, width, connection.to, to_device);
+                    clipped += write(values, None, data, width, connection.to, to_device);
                 }
             }
         });
@@ -572,8 +684,11 @@ impl<'a> Routed<'a> {
 
 /// Writes `values` to channel `channel` of `data`, which has `width` channels, and returns how many
 /// were clipped.
+///
+/// If they are faded, `fade` is the fade of the callback and the frame of it that `values` start at.
 fn write<F: Float, T: Sample, D: Copy>(
     values: &[F],
+    fade: Option<(Ramp, usize)>,
     data: &mut [D],
     width: usize,
     channel: u16,
@@ -583,7 +698,16 @@ fn write<F: Float, T: Sample, D: Copy>(
     let mut clipped = 0;
     // A chunk at a time: converting one costs a fraction of converting it value by value, which
     // shows at many channels.
-    for values in values.chunks(CHUNK) {
+    for (chunk, values) in values.chunks(CHUNK).enumerate() {
+        let mut buffer = [F::SILENCE; CHUNK];
+        let values = match fade {
+            Some((ramp, start)) => {
+                let buffer = &mut buffer[..values.len()];
+                faded(values, buffer, ramp, start + chunk * CHUNK);
+                &*buffer
+            }
+            None => values,
+        };
         let mut converted = [T::SILENCE; CHUNK];
         let converted = &mut converted[..values.len()];
         // The two slices are as long as each other, so this does not fail.

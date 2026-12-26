@@ -35,6 +35,7 @@ struct State {
     opened: Option<(StreamConfig, SampleFormat)>,
     playing: bool,
     refuse: Option<ErrorKind>,
+    refuses_to_play: bool,
     has_no_name: bool,
     id: Option<String>,
     only_records: bool,
@@ -87,6 +88,11 @@ impl Fake {
     /// Makes every stream built from now on fail with `kind`.
     pub(crate) fn refuse(&self, kind: ErrorKind) {
         self.state().refuse = Some(kind);
+    }
+
+    /// Refuses to play from now on, or no longer.
+    pub(crate) fn refuse_to_play(&self, refuses: bool) {
+        self.state().refuses_to_play = refuses;
     }
 
     /// Has no description from now on, as a device that is gone.
@@ -332,7 +338,11 @@ pub(crate) struct FakeStream(Fake);
 
 impl StreamTrait for FakeStream {
     fn play(&self) -> Result<(), Error> {
-        self.0.state().playing = true;
+        let mut state = self.0.state();
+        if state.refuses_to_play {
+            return Err(Error::new(ErrorKind::DeviceBusy));
+        }
+        state.playing = true;
         Ok(())
     }
 
