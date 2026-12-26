@@ -198,7 +198,8 @@ pub(crate) struct Channels<'a, F> {
 impl<F: Float> Channels<'_, F> {
     /// Copies `values`, which start at frame `offset`, if they are those of a source.
     ///
-    /// If they are faded, `fade` is the fade of the callback and the frame of it that they start at.
+    /// If they are faded, `fade` is the fade of the callback and the frame of it that they start
+    /// at.
     pub(crate) fn write(
         &mut self,
         key: NodeKey,
@@ -288,8 +289,8 @@ impl<F: Float> InputResampler<F> {
         Duration::from_secs_f64((self.left as f64 + self.delay - ahead) / self.rate.get())
     }
 
-    /// Converts the next `frames` of the device, at most [`MAX_INPUT`], which `record` writes to the
-    /// slice it gets for each channel. Returns the inlet's frames of each channel, and how many
+    /// Converts the next `frames` of the device, at most [`MAX_INPUT`], which `record` writes to
+    /// the slice it gets for each channel. Returns the inlet's frames of each channel, and how many
     /// they are.
     pub(crate) fn process(
         &mut self,

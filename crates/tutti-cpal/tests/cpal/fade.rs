@@ -2,7 +2,7 @@
 
 use crate::fake::Fake;
 use crate::input::inlet;
-use crate::rig::{Rig, Signal, config, graph, play, ramp, speaker};
+use crate::rig::{Rig, Signal, config, graph, graph_in_blocks, play, ramp, speaker};
 use std::sync::Arc;
 use std::time::Duration;
 use tutti_cpal::tutti_audio_device::tutti_buffers::SampleFormat;
@@ -131,8 +131,11 @@ fn a_stream_that_cannot_go_on_stays_silent() {
     listen(&rig.fake, 100, 100);
     rig.output.fade_out();
     listen(&rig.fake, 500, 100);
+    rig.fake.set_now(Duration::from_millis(10));
+    assert!(rig.output.is_silent());
     rig.fake.refuse_to_play(true);
     assert!(rig.output.play().is_err());
+    assert!(rig.output.is_silent());
     assert_eq!(listen(&rig.fake, 100, 100), [0.0; 100]);
     rig.fake.refuse_to_play(false);
     rig.output.play().unwrap();
@@ -165,6 +168,22 @@ fn the_frame_that_is_heard_stops_with_the_sound() {
     let ended = status.instant_of(end).unwrap();
     assert!(now - ended >= ms(360) && now - ended < ms(500));
     assert_eq!(status.instant_of(Frame::new(end.get() + 1)), None);
+
+    // It does not go back when the sound goes on, though the next frame is heard in 100 ms.
+    rig.output.play().unwrap();
+    call(1_500);
+    let status = rig.output.status();
+    assert_eq!(status.frame_at(Instant::now()), Some(end));
+    let later = status.frame_at(Instant::now() + ms(105)).unwrap();
+    assert!(later > end && later < Frame::new(end.get() + 2_400));
+    // Nor in the next stream.
+    let renderer = rig.output.stop().unwrap();
+    let fake = Fake::new();
+    let output = Output::open(&fake.device(), config(1), front(), renderer).unwrap();
+    fake.output(&mut [0.0_f32; 480], ms(1_000), ms(1_100));
+    fake.set_now(ms(1_000));
+    let end = Frame::new(end.get() + 480);
+    assert_eq!(output.status().frame_at(Instant::now()), Some(end));
 }
 
 #[test]
@@ -248,6 +267,20 @@ fn a_converted_stream_fades_without_a_click_and_loses_nothing() {
     assert!(!output.is_silent());
     fake.set_now(Duration::from_micros(1_018_000));
     assert!(output.is_silent());
+}
+
+#[test]
+fn a_fade_goes_on_from_block_to_block() {
+    let (renderer, _graph) = graph_in_blocks(ChannelMap::MONO, ones(), RenderMode::Realtime, 32);
+    let fake = Fake::new();
+    let output = Output::open(&fake.device(), config(1), front(), renderer).unwrap();
+    let mut heard = listen(&fake, 100, 100);
+    output.fade_out();
+    heard.extend(listen(&fake, 500, 500));
+    output.play().unwrap();
+    heard.extend(listen(&fake, 500, 500));
+    assert!(has_no_click(&heard));
+    assert_eq!((heard[400], heard[900]), (0.0, 1.0));
 }
 
 #[test]

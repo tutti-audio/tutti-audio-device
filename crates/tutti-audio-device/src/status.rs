@@ -102,6 +102,8 @@ pub struct Status {
     heard: Option<Anchor>,
     /// Whether the graph renders nothing after `next_frame`, since the sound was faded out.
     is_stopped: bool,
+    /// The first frame since the stream was opened, or since the sound was faded out.
+    start_frame: Frame,
 }
 
 impl Status {
@@ -183,7 +185,8 @@ impl Status {
     ///
     /// It is the reverse of [`instant_of`](Self::instant_of), and also returns `None` for a time
     /// before frame 0 is heard. After [`Output::fade_out`](crate::Output::fade_out) it stays at the
-    /// frame where the sound ended.
+    /// frame where the sound ended, until the next one is heard. In a stream that goes on with a
+    /// graph from another one, it begins with that graph's next frame.
     ///
     /// # Examples
     ///
@@ -198,7 +201,12 @@ impl Status {
     /// ```
     #[must_use]
     pub fn frame_at(&self, at: Instant) -> Option<Frame> {
-        let frame = self.heard?.frame_at(at)?;
+        let frame = self.heard?.frame_at(at);
+        if self.start_frame == Frame::ZERO && !self.is_stopped {
+            return frame;
+        }
+        // Until the first frame is heard, the sound stands where it ended.
+        let frame = frame.unwrap_or(self.start_frame).max(self.start_frame);
         Some(if self.is_stopped {
             frame.min(self.next_frame)
         } else {
@@ -403,6 +411,8 @@ pub(crate) struct Counts {
     max_callback: u64,
     /// 1 if the graph renders nothing more, since the sound was faded out.
     is_stopped: u64,
+    /// The first frame since the stream was opened, or since the sound was faded out.
+    start_frame: u64,
     busy_nanos: u64,
     peak_load: f64,
     over_budget: u64,
@@ -425,6 +435,7 @@ impl Counts {
             min_callback: buffer as u64,
             max_callback: buffer as u64,
             is_stopped: 0,
+            start_frame: frame,
             latency_nanos: NONE,
             playback_nanos: NONE,
             ..Self::zeroed()
@@ -492,8 +503,8 @@ pub(crate) enum CallbackSize {
 }
 
 impl Tally {
-    /// A callback for `frames` frames of the graph starts, the renderer being at `frame`, `latency` before
-    /// it is heard at `playback` on the stream's clock; `None` when the backend states a
+    /// A callback for `frames` frames of the graph starts, the renderer being at `frame`, `latency`
+    /// before it is heard at `playback` on the stream's clock; `None` when the backend states a
     /// playback time before the callback's. Publishes before anything renders.
     ///
     pub(crate) fn start(
@@ -519,6 +530,9 @@ impl Tally {
         }
         // Without a new frame there is nothing to say about when frames are heard.
         let is_stopped = matches!(callback, CallbackSize::Cut);
+        if counts.is_stopped != 0 && !is_stopped && size > 0 {
+            counts.start_frame = frame;
+        }
         counts.is_stopped = u64::from(is_stopped);
         counts.callbacks += 1;
         counts.frames += size;
@@ -586,6 +600,7 @@ impl Readings {
                 .then(|| Duration::from_nanos(counts.latency_nanos)),
             heard,
             is_stopped: counts.is_stopped != 0,
+            start_frame: Frame::new(counts.start_frame),
         }
     }
 }
@@ -725,12 +740,24 @@ mod tests {
         assert_eq!(status.instant_of(Frame::new(520)), Some(now + ms(10)));
         assert_eq!(status.frame_at(now + ms(20)), Some(Frame::new(1000)));
         assert_eq!(status.frame_at(now + ms(30)), Some(Frame::new(1480)));
-        assert_eq!(status.frame_at(now), Some(Frame::new(40)));
-        // Before frame 0.
-        assert_eq!(status.frame_at(now - ms(5)), None);
+        // The frames before it were heard from another stream, so it stands there until then.
+        assert_eq!(status.frame_at(now), Some(Frame::new(1000)));
+        assert_eq!(status.frame_at(now - ms(50)), Some(Frame::new(1000)));
         // Read after the frame was heard.
         let status = read(&readings, 540, now);
         assert_eq!(status.instant_of(Frame::new(1000)), Some(now - ms(10)));
+    }
+
+    #[test]
+    fn no_frame_is_heard_before_the_first_one() {
+        let (mut tally, readings) = tally(RATE, 0, 480);
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let whole = CallbackSize::Whole { max: 480 };
+        tally.start(0, 480, whole, Some((ms(30), ms(530))));
+        let status = read(&readings, 510, now);
+        assert_eq!(status.frame_at(now), None);
+        assert_eq!(status.frame_at(now + ms(20)), Some(Frame::new(0)));
     }
 
     #[test]

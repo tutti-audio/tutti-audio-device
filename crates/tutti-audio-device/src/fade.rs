@@ -63,13 +63,28 @@ pub(crate) fn channel(rate: f64, is_cut: bool) -> (FadeControl, Fade) {
 }
 
 impl FadeControl {
-    /// Asks for silence, or for the sound again. Returns what was asked for before.
-    pub(crate) fn want_silence(&self, is_wanted: bool) -> bool {
+    /// Asks for silence.
+    pub(crate) fn want_silence(&self) {
         let shared = &*self.0;
-        if !is_wanted {
+        // A time from before the sound was wanted again is not when it ends this time.
+        if !shared.is_silence_wanted.load(Ordering::Relaxed) {
             shared.silent_from.store(NONE, Ordering::Relaxed);
+            shared.is_silence_wanted.store(true, Ordering::Relaxed);
         }
-        shared.is_silence_wanted.swap(is_wanted, Ordering::Relaxed)
+    }
+
+    /// Asks for the sound again while `start` starts the stream, and for what it was before if that
+    /// fails.
+    pub(crate) fn want_sound<E>(&self, start: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        let shared = &*self.0;
+        let was_wanted = shared.is_silence_wanted.swap(false, Ordering::Relaxed);
+        let silent_from = shared.silent_from.swap(NONE, Ordering::Relaxed);
+        let started = start();
+        if started.is_err() && was_wanted {
+            shared.silent_from.store(silent_from, Ordering::Relaxed);
+            shared.is_silence_wanted.store(true, Ordering::Relaxed);
+        }
+        started
     }
 
     /// When the last of the sound is heard, on the stream's clock, once the callback has faded it

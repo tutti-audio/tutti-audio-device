@@ -370,8 +370,8 @@ impl<F: Float> Output<F> {
     /// Corrects the delay that the device states, by adding `offset` to it.
     ///
     /// Devices often state a delay that is too short, because they leave out a part of their own.
-    /// What the app shows with the sound is then early, and a recording lands late. Let the user set
-    /// this if they notice it. It can be negative, for a device that states too much.
+    /// What the app shows with the sound is then early, and a recording lands late. Let the user
+    /// set this if they notice it. It can be negative, for a device that states too much.
     ///
     /// It changes [`Status::latency`] and the times of a [`Status`], from the next one on, and no
     /// sound. It is zero at first.
@@ -393,7 +393,8 @@ impl<F: Float> Output<F> {
     /// Fades the sound out over 5 ms, so that it does not click where it ends.
     ///
     /// Call it before [`stop`](Self::stop), [`pause`](Self::pause) or a drop, and wait until
-    /// [`is_silent`](Self::is_silent) returns `true`. [`play`](Self::play) fades the sound in again.
+    /// [`is_silent`](Self::is_silent) returns `true`. [`play`](Self::play) fades the sound in
+    /// again.
     ///
     /// The graph stops where the sound does, even if the stream goes on, and changes to the graph
     /// wait too. The next stream, or `play`, continues from there.
@@ -416,15 +417,15 @@ impl<F: Float> Output<F> {
     /// }
     /// ```
     pub fn fade_out(&self) {
-        self.fade.want_silence(true);
+        self.fade.want_silence();
     }
 
     /// Returns `true` once the sound has [faded out](Self::fade_out) and the last of it was heard.
     ///
-    /// It goes by the delay that the device states and by the
-    /// [offset](Self::set_latency_offset) to it. If the device states none, it counts as zero, and
-    /// the end of the fade can still be on its way to the speaker. It stays `false` if the device does not ask for
-    /// sound, because it is gone or was not started, so do not wait for it without an end.
+    /// It goes by the delay that the device states and by the [offset](Self::set_latency_offset) to
+    /// it. If the device states none, it counts as zero, and the end of the fade can still be on
+    /// its way to the speaker. It stays `false` if the device does not ask for sound, because it is
+    /// gone or was not started, so do not wait for it without an end.
     #[must_use]
     pub fn is_silent(&self) -> bool {
         let silent_from = self.fade.silent_from();
@@ -480,12 +481,7 @@ impl<F: Float> Output<F> {
     ///
     /// Returns the backend's error if it cannot start the stream.
     pub fn play(&self) -> Result<(), DeviceError> {
-        let was_wanted = self.fade.want_silence(false);
-        let played = self.stream.play();
-        if played.is_err() {
-            self.fade.want_silence(was_wanted);
-        }
-        played
+        self.fade.want_sound(|| self.stream.play())
     }
 
     /// Pauses playing; [`play`](Self::play) resumes it.
@@ -685,7 +681,8 @@ impl<'a> Routed<'a> {
 /// Writes `values` to channel `channel` of `data`, which has `width` channels, and returns how many
 /// were clipped.
 ///
-/// If they are faded, `fade` is the fade of the callback and the frame of it that `values` start at.
+/// If they are faded, `fade` is the fade of the callback and the frame of it that `values` start
+/// at.
 fn write<F: Float, T: Sample, D: Copy>(
     values: &[F],
     fade: Option<(Ramp, usize)>,

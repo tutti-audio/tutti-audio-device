@@ -68,8 +68,8 @@ impl Routing {
             })
     }
 
-    /// Creates a routing that plays graph output `key` on the device channels `to`: its channel 0 on
-    /// the first of them, its channel 1 on the second, and so on.
+    /// Creates a routing that plays graph output `key` on the device channels `to`: its channel 0
+    /// on the first of them, its channel 1 on the second, and so on.
     ///
     /// Use it for an audio interface with many outputs, whose user says where the speakers are.
     ///
@@ -198,8 +198,8 @@ fn places(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
     Some((0..).zip(places?).collect())
 }
 
-/// Returns the speakers of `channels`, or `None` if one is not a speaker with a name. Several can be
-/// unassigned, so that is no name to find a channel by.
+/// Returns the speakers of `channels`, or `None` if one is not a speaker with a name. Several can
+/// be unassigned, so that is no name to find a channel by.
 fn names(channels: &ChannelMap) -> Option<&[Speaker]> {
     match channels {
         ChannelMap::Speakers(speakers) if speakers.is_fully_named() => {
