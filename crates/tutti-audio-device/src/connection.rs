@@ -216,12 +216,13 @@ pub(crate) fn to_channel_count(channels: &[u16]) -> ChannelCount {
 
 /// Gives the stream as many channels as the chosen ones need.
 pub(crate) fn ensure_channels(stream_config: &mut StreamConfig, chosen_channels: &[u16]) {
-    let needed_count = chosen_channels
+    let needed_channel_count = chosen_channels
         .iter()
         .max()
         .map_or(0, |last| last.saturating_add(1));
-    if needed_count > u16::from(stream_config.channels.channels()) {
-        stream_config.channels = ChannelMap::Discrete(ChannelCount::from_count(needed_count));
+    if needed_channel_count > u16::from(stream_config.channels.channels()) {
+        stream_config.channels =
+            ChannelMap::Discrete(ChannelCount::from_count(needed_channel_count));
     }
 }
 

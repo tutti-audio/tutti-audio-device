@@ -190,19 +190,20 @@ impl<F: Float> Input<F> {
         resampler: Option<ResamplerConstructor<F>>,
     ) -> Result<Self, OpenError<InletWriter<F>>> {
         let inlet_rate = writer.sample_rate();
-        let inlet_count = writer.map().channels().count();
+        let inlet_channel_count = writer.map().channels().count();
         let is_same_rate = config.sample_rate == inlet_rate;
         let resampler = resampler.filter(|_| !is_same_rate);
-        let resampler = resampler.and_then(|new| new(config.sample_rate, inlet_rate, inlet_count));
+        let resampler =
+            resampler.and_then(|new| new(config.sample_rate, inlet_rate, inlet_channel_count));
         let refusal = if !is_same_rate && resampler.is_none() {
             Some(OpenErrorKind::Rate {
                 device: config.sample_rate,
                 graph: inlet_rate,
             })
-        } else if channels.len() != inlet_count {
+        } else if channels.len() != inlet_channel_count {
             Some(OpenErrorKind::Width {
                 given: channels.len(),
-                inlet: inlet_count,
+                inlet: inlet_channel_count,
             })
         } else {
             channels
@@ -236,7 +237,7 @@ impl<F: Float> Input<F> {
             writer,
             device_channels: channels.to_vec(),
             device_channel_count: config.channels.channels().count(),
-            chunk: vec![F::SILENCE; MAX_INPUT_FRAMES * inlet_count],
+            chunk: vec![F::SILENCE; MAX_INPUT_FRAMES * inlet_channel_count],
             resampler,
             status_writer,
             panic_catcher: PanicCatcher::new(),

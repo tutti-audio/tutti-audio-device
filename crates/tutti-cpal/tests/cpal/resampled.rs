@@ -365,7 +365,7 @@ fn a_stream_opened_with_the_renderer_goes_on() {
 
 #[test]
 fn a_rate_that_cannot_be_converted_is_refused() {
-    let open_refused = |graph_rate, rate, routing| {
+    let try_open = |graph_rate, rate, routing| {
         let builder = Graph::<f32>::builder().sample_rate(SampleRate::new(graph_rate).unwrap());
         let parts = builder.build().unwrap();
         let card = FakeCard::new();
@@ -381,11 +381,11 @@ fn a_rate_that_cannot_be_converted_is_refused() {
     };
     let none = Routing::new;
     assert_eq!(
-        open_refused(44_100.5, 48_000, none()),
+        try_open(44_100.5, 48_000, none()),
         message(48_000, "44100.5")
     );
-    assert_eq!(open_refused(GRAPH_RATE, 749, none()), message(749, "48000"));
-    assert_eq!(open_refused(GRAPH_RATE, 750, none()), Ok(()));
+    assert_eq!(try_open(GRAPH_RATE, 749, none()), message(749, "48000"));
+    assert_eq!(try_open(GRAPH_RATE, 750, none()), Ok(()));
 }
 
 /// Both are wrong here, and the rate comes first.

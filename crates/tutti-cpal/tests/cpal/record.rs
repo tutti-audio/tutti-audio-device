@@ -173,8 +173,8 @@ fn pulse_lands_on_its_frame(devices: DeviceFigures, into: usize) {
     let punch = devices.output_frames + BAR_FRAMES;
     let answered = punch + into;
     // Output frame `f` is heard at this many frames past `f` on the input's count.
-    let total_latency = devices.input_latency + devices.output_late + devices.output_latency;
-    let nominal = (answered + to_frames(total_latency)) as f64;
+    let heard_offset = devices.input_latency + devices.output_late + devices.output_latency;
+    let nominal = (answered + to_frames(heard_offset)) as f64;
     let pulse = (nominal * (1.0 + devices.drift * 1e-6)).round() as usize;
     simulation
         .until_recorded(

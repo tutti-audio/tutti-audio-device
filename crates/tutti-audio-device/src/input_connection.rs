@@ -161,14 +161,14 @@ fn open_input<F: Float + rubato::Sample>(
         .and_then(|mut stream_config| {
             config.check_sample_rate(&stream_config, graph_rate)?;
             config.set_buffer_size(&mut stream_config, graph_rate);
-            let device_count = stream_config.channels.channels();
+            let device_channel_count = stream_config.channels.channels();
             let channels = match &config.channels {
                 Some(chosen) => {
                     connection::ensure_channels(&mut stream_config, chosen);
                     chosen.clone()
                 }
-                None if device_count.count() == 1 => vec![0; inlet_channels.count()],
-                None => (0..u16::from(device_count.min(inlet_channels))).collect(),
+                None if device_channel_count.count() == 1 => vec![0; inlet_channels.count()],
+                None => (0..u16::from(device_channel_count.min(inlet_channels))).collect(),
             };
             if channels.len() != inlet_channels.count() {
                 return Err(ConnectionError::Channels {

@@ -177,15 +177,15 @@ impl Routing {
 /// Returns the channel of `device` for each of `channels`, or `None` if it has no place for one.
 fn find_device_channels(channels: ChannelMap, device: ChannelMap) -> Option<Vec<(u16, u16)>> {
     let channel_count = u16::from(channels.channels());
-    let device_count = u16::from(device.channels());
+    let device_channel_count = u16::from(device.channels());
     let (Some(speakers), Some(device_speakers)) =
         (find_speakers(&channels), find_speakers(&device))
     else {
         if channels == ChannelMap::MONO {
-            return (device_count > 0)
-                .then(|| (0..device_count.min(2)).map(|to| (0, to)).collect());
+            return (device_channel_count > 0)
+                .then(|| (0..device_channel_count.min(2)).map(|to| (0, to)).collect());
         }
-        return (channel_count <= device_count).then(|| {
+        return (channel_count <= device_channel_count).then(|| {
             (0..channel_count)
                 .map(|channel| (channel, channel))
                 .collect()

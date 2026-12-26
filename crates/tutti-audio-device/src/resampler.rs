@@ -269,7 +269,7 @@ impl<F: Float> InputResampler<F> {
             frame_ratio,
             device_rate: device,
             delay,
-            // The filter may take one frame less than the steps say, and catches up later.
+            // The filter may take one frame less than the frame ratio says, and catches up later.
             input: silent_channels(MARGIN_FRAMES + 1 + max_left + MAX_INPUT_FRAMES),
             waiting_frames: MARGIN_FRAMES,
             left_frames: 0,
