@@ -262,7 +262,8 @@ pub trait Stream: Send {
     /// do until a click.
     ///
     /// It is `true` only after [`play`](Self::play), which is then called again and again until the
-    /// stream runs.
+    /// stream runs. It must not become `true` again after that, because the stream could then be
+    /// reported as stalled.
     fn is_waiting_for_user(&self) -> bool {
         false
     }

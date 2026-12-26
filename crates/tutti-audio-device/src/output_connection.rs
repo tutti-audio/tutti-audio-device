@@ -382,16 +382,14 @@ impl<F: Float> ReadOutput for Mutex<SharedStream<Output<F>>> {
 ///
 /// # Examples
 ///
-/// The frame that is heard now, for a cursor on the screen:
+/// A lamp that goes on when a frame is heard, not when it is rendered:
 ///
 /// ```no_run
 /// use tutti_audio_device::OutputClock;
 /// use tutti_audio_device::tutti_graph::Frame;
-/// use tutti_audio_device::web_time::Instant;
 ///
-/// fn cursor(clock: &OutputClock) -> Frame {
-///     // Without a device the song stands still.
-///     clock.frame_at(Instant::now()).unwrap_or_else(|| clock.rendered())
+/// fn is_lamp_on(clock: &OutputClock, frame: Frame) -> bool {
+///     clock.heard() >= frame
 /// }
 /// ```
 #[derive(Clone)]
@@ -412,6 +410,29 @@ impl OutputClock {
         self.0
             .read_status()
             .map_or_else(Frame::new, |status| status.rendered)
+    }
+
+    /// Returns the frame that is heard now, for a cursor on the screen.
+    ///
+    /// It is never past [`rendered`](Self::rendered). It is that frame if no device is open, since
+    /// the sound goes on from there, and if the device does not say when frames are heard. Until
+    /// the first frame of a device is heard, it stays at that frame.
+    ///
+    /// It can go back. The clock of a device is not perfectly even, which makes a few frames. After
+    /// a pause in which the device asked for no sound, or a change of the latency offset, it can be
+    /// as much as the latency. For a cursor that never goes back, keep the highest reading.
+    #[must_use]
+    pub fn heard(&self) -> Frame {
+        let status = match self.0.read_status() {
+            Ok(status) => status,
+            Err(next_frame) => return Frame::new(next_frame),
+        };
+        if status.heard_at(status.rendered).is_none() {
+            return status.rendered;
+        }
+        // The first frame may still be on its way.
+        let heard = status.frame_at(Instant::now()).unwrap_or(Frame::ZERO);
+        heard.min(status.rendered)
     }
 
     /// Returns the first frame at which a change sent now can still take effect. See

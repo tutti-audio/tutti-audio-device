@@ -407,6 +407,52 @@ fn stop_gives_the_renderer_back() {
     assert!(second.connection.stop().is_ok());
 }
 
+/// What is heard comes after what is rendered by the latency of the device, from the first frame on.
+#[test]
+fn the_clock_says_which_frame_is_heard() {
+    // The device stands still, but real time passes while the clock is read. It is less than this.
+    let assert_heard = |clock: &OutputClock, frame: u64| {
+        let heard = clock.heard().get();
+        assert!(
+            (frame..frame + 2_400).contains(&heard),
+            "{heard} at {frame}"
+        );
+        assert!(clock.heard() <= clock.rendered());
+    };
+    let a = device("a").with_latency(ms(300));
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    let clock = app.connection.clock();
+    assert_eq!(clock.heard(), Frame::ZERO, "no device");
+    app.run(ms(0), &[]);
+    a.render(4_800);
+    assert_eq!(clock.heard(), Frame::ZERO, "all is on its way");
+    a.render(9_600);
+    a.render(4_800);
+    assert_eq!(clock.rendered(), Frame::new(19_200));
+    assert_heard(&clock, 4_800);
+    a.advance(ms(100));
+    assert_heard(&clock, 9_600);
+    // The device asks for nothing more, and so nothing after the last frame is heard.
+    a.advance(ms(1_000));
+    assert_eq!(clock.heard(), Frame::new(19_200));
+
+    // The next device goes on with the frame after the last one that the first has rendered.
+    let b = device("b").with_latency(ms(300));
+    app.set_devices(&[&b]);
+    a.unplug();
+    app.run(ms(0), &[]);
+    let start = clock.rendered();
+    assert_eq!(clock.heard(), start);
+    b.render(4_800);
+    assert_eq!(clock.heard(), start);
+    b.render(14_400);
+    assert_heard(&clock, start.get() + 4_800);
+
+    drop(app);
+    assert!(clock.status().is_none());
+    assert_eq!(clock.heard(), clock.rendered(), "it would go on from there");
+}
+
 /// The device goes on while the sound fades out.
 #[test]
 fn the_clock_is_at_the_last_frame_after_stop() {
