@@ -53,13 +53,13 @@
 //!
 //! **To find out that a device is gone**, read [`Output::next_event`], which returns an
 //! [`Event`]. Add a [`StallTimer`] for audio systems that stop without saying so. To be woken
-//! instead of asking on a timer, use [`Output::with_notify`].
+//! instead of asking on a timer, use [`Output::with_notifier`].
 //!
 //! **To measure the stream** (delay, load, lost sound), read [`Output::status`] for a
 //! [`Status`] and [`Input::status`] for an [`InputStatus`].
 //!
 //! **To line something up with what is heard**, such as a cursor on screen or a change of
-//! tempo, use [`Status::instant_of`], [`Status::frame_at`] and [`Status::earliest_frame`].
+//! tempo, use [`Status::heard_at`], [`Status::frame_at`] and [`Status::earliest_frame`].
 //!
 //! **To run without a sound card**, open a [`SilentDevice`]. For the tests of your program there is
 //! `TestDevice`, behind the `test-device` feature.
@@ -88,13 +88,13 @@ compile_error!(
      thread calls Renderer::render itself."
 );
 
+mod callback_state;
 mod connection;
 mod device;
 mod error;
 mod events;
 mod fade;
 mod guard;
-mod home;
 mod id;
 mod input;
 mod input_connection;

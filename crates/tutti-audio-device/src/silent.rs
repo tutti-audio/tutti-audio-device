@@ -135,8 +135,8 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn change(&self, change: impl FnOnce(&mut State)) {
-        change(&mut self.state());
+    fn update(&self, update: impl FnOnce(&mut State)) {
+        update(&mut self.state());
         self.changed.notify_one();
     }
 
@@ -155,7 +155,10 @@ impl Shared {
             }
             let now = Instant::now();
             let due = *next.get_or_insert(now);
-            if let Some(early) = due.checked_duration_since(now).filter(|t| !t.is_zero()) {
+            if let Some(early) = due
+                .checked_duration_since(now)
+                .filter(|early| !early.is_zero())
+            {
                 let waited = self.changed.wait_timeout(state, early);
                 state = waited.unwrap_or_else(PoisonError::into_inner).0;
                 continue;
@@ -187,12 +190,12 @@ struct SilentStream {
 
 impl Stream for SilentStream {
     fn play(&self) -> Result<(), DeviceError> {
-        self.shared.change(|state| state.is_playing = true);
+        self.shared.update(|state| state.is_playing = true);
         Ok(())
     }
 
     fn pause(&self) -> Result<(), DeviceError> {
-        self.shared.change(|state| state.is_playing = false);
+        self.shared.update(|state| state.is_playing = false);
         Ok(())
     }
 
@@ -207,7 +210,7 @@ impl Stream for SilentStream {
 
 impl Drop for SilentStream {
     fn drop(&mut self) {
-        self.shared.change(|state| state.is_closed = true);
+        self.shared.update(|state| state.is_closed = true);
         if let Some(thread) = self.thread.take() {
             // The graph's panics do not leave the callback, so there is nothing to pass on.
             let _ = thread.join();

@@ -1,11 +1,11 @@
 //! A device feeding an inlet of the graph.
 
+use crate::callback_state::{self, CallbackState, CallbackStateSlot};
 use crate::events::{self, Events, Reporter};
 use crate::guard::Guard;
-use crate::home::{self, Home, Lodging};
 use crate::output::with_buffer_size;
 use crate::resampler::{InputResampler, MAX_INPUT};
-use crate::status::{self, InputCounts, InputStatus, InputTally, Readings};
+use crate::status::{self, InputCounts, InputStatus, InputStatusWriter, StatusReader};
 use crate::{
     DeviceError, DeviceErrorKind, Event, InputDevice, OpenError, OpenErrorKind, StopError, Stream,
     StreamConfig,
@@ -85,8 +85,8 @@ type NewResampler<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResample
 pub struct Input<F: Float> {
     // First: the stream's callback goes before the channels it sends through.
     stream: Box<dyn Stream>,
-    home: Home<Capture<F>>,
-    readings: Readings<InputCounts>,
+    callback_state: CallbackState<Capture<F>>,
+    status_reader: StatusReader<InputCounts>,
     events: Events,
     /// The frames the writer had accepted when the stream took it.
     before: u64,
@@ -217,20 +217,20 @@ impl<F: Float> Input<F> {
             return Err(OpenError::new(kind, writer));
         }
         let opened = with_buffer_size(config, |config| {
-            let (home, lodging) = home::channel();
+            let (callback_state, slot) = callback_state::channel();
             let (reporter, events) = events::channel();
             let callback = InputCallback {
-                lodging,
+                slot,
                 reporter: reporter.clone(),
             };
             let stream = device.open_input(config, callback, reporter)?;
-            Ok((stream, home, events))
+            Ok((stream, callback_state, events))
         });
-        let (config, (stream, mut home, events)) = match opened {
+        let (config, (stream, mut callback_state, events)) = match opened {
             Ok(opened) => opened,
             Err(error) => return Err(OpenError::new(OpenErrorKind::Device(error), writer)),
         };
-        let (tally, readings) = status::input_tally(rate);
+        let (status_writer, status_reader) = status::input_status_channel(rate);
         let before = writer.accepted();
         let capture = Capture {
             writer,
@@ -238,17 +238,17 @@ impl<F: Float> Input<F> {
             width: config.channels.channels().count(),
             chunk: vec![F::SILENCE; MAX_INPUT * inlet],
             resampler,
-            tally,
+            status_writer,
             guard: Guard::new(),
         };
-        if let Err(capture) = home.send(capture) {
+        if let Err(capture) = callback_state.send(capture) {
             let error = DeviceError::new(DeviceErrorKind::Invalidated);
             return Err(OpenError::new(OpenErrorKind::Device(error), capture.writer));
         }
         Ok(Self {
             stream,
-            home,
-            readings,
+            callback_state,
+            status_reader,
             events,
             before,
             latency_offset: Seconds::new(0.0),
@@ -306,9 +306,9 @@ impl<F: Float> Input<F> {
     /// [`InputStatus`] has an example.
     #[must_use]
     pub fn status(&self) -> InputStatus {
-        let mut status = self.readings.read(self.stream.now(), Instant::now());
+        let mut status = self.status_reader.read(self.stream.now(), Instant::now());
         status.add_latency(self.latency_offset);
-        status.xruns = self.events.xruns();
+        status.dropouts = self.events.dropouts();
         status.events_lost = self.events.events_lost();
         status.before = self.before;
         status
@@ -332,17 +332,18 @@ impl<F: Float> Input<F> {
 
     /// Returns the stream set to notify `notifier` when there is something to read.
     ///
-    /// It works as [`Output::with_notify`](crate::Output::with_notify) does, which has an example:
-    /// the notifier is notified when the stream reports an event, when it
+    /// It works as [`Output::with_notifier`](crate::Output::with_notifier) does, which has an
+    /// example: the notifier is notified when the stream reports an event, when it
     /// [closes](Self::is_closed), and once during this call, for anything reported earlier. Several
     /// reports can arrive as one wake-up, so read until [`next_event`](Self::next_event) returns
-    /// `None` each time. An [xrun](crate::InputStatus::xruns) is only counted and does not notify.
+    /// `None` each time. A [dropout](crate::InputStatus::dropouts) is only counted and does not
+    /// notify.
     ///
     /// # Panics
     ///
     /// Panics if the stream already has a notifier.
     #[must_use]
-    pub fn with_notify(self, notifier: Notifier) -> Self {
+    pub fn with_notifier(self, notifier: Notifier) -> Self {
         self.events.notify_with(notifier);
         self
     }
@@ -392,11 +393,13 @@ impl<F: Float> Input<F> {
     /// ```
     pub fn stop(self) -> Result<InletWriter<F>, StopError> {
         let Self {
-            stream, mut home, ..
+            stream,
+            mut callback_state,
+            ..
         } = self;
         drop(stream);
-        let capture = home.take().ok_or(StopError::NotReturned)?;
-        if capture.guard.is_blown() {
+        let capture = callback_state.take().ok_or(StopError::NotReturned)?;
+        if capture.guard.has_panicked() {
             return Err(StopError::Panicked);
         }
         Ok(capture.writer)
@@ -414,7 +417,7 @@ struct Capture<F: Float> {
     chunk: Vec<F>,
     /// If the device has another sample rate than the inlet.
     resampler: Option<InputResampler<F>>,
-    tally: InputTally,
+    status_writer: InputStatusWriter,
     guard: Guard,
 }
 
@@ -433,7 +436,7 @@ impl<F: Float> Capture<F> {
             width,
             chunk,
             resampler,
-            tally,
+            status_writer,
             guard,
         } = self;
         let width = (*width).max(1);
@@ -448,7 +451,7 @@ impl<F: Float> Capture<F> {
         // Nor is one before the clock's start, which the first frames of a converted stream can
         // have.
         let recorded = latency.and_then(|_| time.recorded.checked_sub(delay));
-        tally.start(frames, latency.map(|latency| latency + delay), recorded);
+        status_writer.start(frames, latency.map(|latency| latency + delay), recorded);
 
         let mut dropped = 0;
         guard.run(chunk, F::SILENCE, report, |chunk| {
@@ -502,7 +505,7 @@ impl<F: Float> Capture<F> {
                 push(&chunk[..count * inlet.count()]);
             }
         });
-        tally.finish(began.elapsed(), dropped);
+        status_writer.finish(began.elapsed(), dropped);
     }
 }
 
@@ -523,7 +526,7 @@ pub struct InputTime {
 /// A backend gets one in [`InputDevice::open_input`], and calls [`capture`](Self::capture) with
 /// each buffer that the device recorded. Dropping it gives the writer back to the [`Input`].
 pub struct InputCallback<F: Float> {
-    lodging: Lodging<Capture<F>>,
+    slot: CallbackStateSlot<Capture<F>>,
     reporter: Reporter,
 }
 
@@ -549,7 +552,7 @@ impl<F: Float> InputCallback<F> {
         from_device: impl Fn(D) -> T,
     ) {
         let _scope = RealtimeScope::enter();
-        if let Some(capture) = self.lodging.get() {
+        if let Some(capture) = self.slot.get() {
             capture.capture(data, time, from_device, &self.reporter);
         }
     }

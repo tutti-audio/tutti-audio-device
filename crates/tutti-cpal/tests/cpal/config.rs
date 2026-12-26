@@ -167,7 +167,11 @@ fn a_device_that_refuses_a_buffer_size_opens_with_its_own() {
     let fake = Fake::new();
     fake.refuse_fixed_buffer();
     let output = open(&fake, 128);
-    let asked: Vec<_> = fake.asked().iter().map(|c| c.buffer_size).collect();
+    let asked: Vec<_> = fake
+        .asked()
+        .iter()
+        .map(|config| config.buffer_size)
+        .collect();
     assert_eq!(asked, [BufferSize::Fixed(128), BufferSize::Default]);
     // The callback of the second try is the one that plays.
     let mut buffer = [9.0_f32; 4];
@@ -221,7 +225,11 @@ fn an_input_gets_the_closest_buffer_size_or_its_own() {
         ..config(2)
     };
     let input = Input::<f32>::open(&fake.device(), config, &[0], writer).unwrap();
-    let asked: Vec<_> = fake.asked().iter().map(|c| c.buffer_size).collect();
+    let asked: Vec<_> = fake
+        .asked()
+        .iter()
+        .map(|config| config.buffer_size)
+        .collect();
     assert_eq!(asked, [BufferSize::Fixed(64), BufferSize::Default]);
     assert!(!input.is_closed());
 }

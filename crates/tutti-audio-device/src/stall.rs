@@ -48,31 +48,34 @@ use web_time::Instant;
 /// ```
 #[derive(Clone, Debug)]
 pub struct StallTimer {
-    bound: Duration,
+    timeout: Duration,
     /// The count last seen to move, and when.
     moved: Option<(u64, Instant)>,
 }
 
 impl StallTimer {
-    /// Creates a timer that reports a stall after `bound` with no new callback.
+    /// Creates a timer that reports a stall after `timeout` with no new callback.
     ///
-    /// `bound` has to be longer than the longest buffer lasts, or a healthy stream counts as
+    /// `timeout` has to be longer than the longest buffer lasts, or a healthy stream counts as
     /// stalled.
     ///
     /// See the [type's example](Self#examples).
     #[must_use]
-    pub fn new(bound: Duration) -> Self {
-        Self { bound, moved: None }
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            moved: None,
+        }
     }
 
-    /// Returns `true` if `callbacks` has not changed for the timer's bound, as of `now`.
+    /// Returns `true` if `callbacks` has not changed for the timer's timeout, as of `now`.
     ///
     /// `callbacks` is [`Status::callbacks`](crate::Status::callbacks). The first call only records
     /// the count and the time. See the [type's example](Self#examples).
     pub fn poll(&mut self, callbacks: u64, now: Instant) -> bool {
         match self.moved {
             Some((seen, since)) if seen == callbacks => {
-                now.saturating_duration_since(since) >= self.bound
+                now.saturating_duration_since(since) >= self.timeout
             }
             _ => {
                 self.moved = Some((callbacks, now));

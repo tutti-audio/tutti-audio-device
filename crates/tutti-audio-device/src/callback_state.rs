@@ -14,74 +14,74 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 /// How long to wait for a backend to drop the callback of a stream that has been dropped. The
 /// docs of `Output` and `Output::stop` state it.
 #[cfg(not(target_arch = "wasm32"))]
-const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The control side's end.
-pub(crate) struct Home<S> {
+pub(crate) struct CallbackState<S> {
     to_callback: SyncSender<S>,
-    back: Receiver<S>,
+    returned: Receiver<S>,
     /// Whether the state is with the callback.
-    out: bool,
+    is_sent: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    wait: std::time::Duration,
+    timeout: std::time::Duration,
 }
 
 /// The callback's end, which it owns.
-pub(crate) struct Lodging<S> {
+pub(crate) struct CallbackStateSlot<S> {
     state: Option<S>,
     from_control: Receiver<S>,
-    back: SyncSender<S>,
+    returned: SyncSender<S>,
 }
 
-pub(crate) fn channel<S>() -> (Home<S>, Lodging<S>) {
+pub(crate) fn channel<S>() -> (CallbackState<S>, CallbackStateSlot<S>) {
     let (to_callback, from_control) = sync_channel(1);
-    let (back_sender, back) = sync_channel(1);
-    let home = Home {
+    let (return_sender, returned) = sync_channel(1);
+    let callback_state = CallbackState {
         to_callback,
-        back,
-        out: false,
+        returned,
+        is_sent: false,
         #[cfg(not(target_arch = "wasm32"))]
-        wait: WAIT,
+        timeout: DROP_TIMEOUT,
     };
-    let lodging = Lodging {
+    let slot = CallbackStateSlot {
         state: None,
         from_control,
-        back: back_sender,
+        returned: return_sender,
     };
-    (home, lodging)
+    (callback_state, slot)
 }
 
-impl<S> Home<S> {
+impl<S> CallbackState<S> {
     /// Sends the state to the callback; `Err` with it when the callback was already dropped.
     pub(crate) fn send(&mut self, state: S) -> Result<(), S> {
         self.to_callback.send(state).map_err(|error| error.0)?;
-        self.out = true;
+        self.is_sent = true;
         Ok(())
     }
 
     /// The state back, waiting for the callback to be dropped: call it once the stream has
     /// been. `None` when it was not sent, has been taken, or the backend still has the callback.
     pub(crate) fn take(&mut self) -> Option<S> {
-        if !std::mem::take(&mut self.out) {
+        if !std::mem::take(&mut self.is_sent) {
             return None;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let state = self.back.recv_timeout(self.wait);
+        let state = self.returned.recv_timeout(self.timeout);
         // The web has one thread, which cannot wait, and no clock to wait by.
         #[cfg(target_arch = "wasm32")]
-        let state = self.back.try_recv();
+        let state = self.returned.try_recv();
         state.ok()
     }
 }
 
-impl<S> Drop for Home<S> {
+impl<S> Drop for CallbackState<S> {
     fn drop(&mut self) {
         // Freed here, on the control side.
         drop(self.take());
     }
 }
 
-impl<S> Lodging<S> {
+impl<S> CallbackStateSlot<S> {
     /// The state, `None` until it has been sent.
     pub(crate) fn get(&mut self) -> Option<&mut S> {
         if self.state.is_none() {
@@ -91,7 +91,7 @@ impl<S> Lodging<S> {
     }
 }
 
-impl<S> Drop for Lodging<S> {
+impl<S> Drop for CallbackStateSlot<S> {
     fn drop(&mut self) {
         let state = self
             .state
@@ -100,7 +100,7 @@ impl<S> Drop for Lodging<S> {
         if let Some(state) = state {
             // The slot is empty and its receiver is with the control side, which drops the
             // stream, and so this, before it.
-            let _ = self.back.try_send(state);
+            let _ = self.returned.try_send(state);
         }
     }
 }
@@ -111,21 +111,21 @@ mod tests {
 
     #[test]
     fn a_callback_that_is_kept_past_the_wait_gives_no_state() {
-        let (mut home, mut lodging) = channel();
-        home.send(7).unwrap();
-        assert_eq!(lodging.get(), Some(&mut 7));
-        home.wait = std::time::Duration::ZERO;
-        assert_eq!(home.take(), None);
+        let (mut callback_state, mut slot) = channel();
+        callback_state.send(7).unwrap();
+        assert_eq!(slot.get(), Some(&mut 7));
+        callback_state.timeout = std::time::Duration::ZERO;
+        assert_eq!(callback_state.take(), None);
         // It does not wait for it a second time.
-        drop(lodging);
-        assert_eq!(home.take(), None);
+        drop(slot);
+        assert_eq!(callback_state.take(), None);
     }
 
     #[test]
     fn a_state_no_callback_has_taken_comes_back() {
-        let (mut home, lodging) = channel();
-        home.send(7).unwrap();
-        drop(lodging);
-        assert_eq!(home.take(), Some(7));
+        let (mut callback_state, slot) = channel();
+        callback_state.send(7).unwrap();
+        drop(slot);
+        assert_eq!(callback_state.take(), Some(7));
     }
 }

@@ -24,7 +24,9 @@ pub(crate) fn patch(rate: SampleRate) -> Result<Patch, Box<dyn Error>> {
     let amplitude = Amplitude::new(0.01).ok_or("no amplitude")?;
     let (sine, _controls) = Oscillator::new(OscillatorWave::Sine, Hz::new(440.0), amplitude);
     let oscillator = NodeKey::new(1);
-    let added = graph.add(oscillator, sine).map_err(|e| e.to_string())?;
+    let added = graph
+        .add(oscillator, sine)
+        .map_err(|error| error.to_string())?;
     let [out] = added.audio_outputs().indices()?;
     let sink = graph.add_output(SPEAKER, ChannelMap::MONO)?;
     graph.connect(Wire::audio(Port::new(oscillator, out), sink))?;

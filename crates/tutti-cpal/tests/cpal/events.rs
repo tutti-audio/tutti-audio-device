@@ -25,7 +25,7 @@ fn kind(event: Option<Event>) -> (bool, DeviceErrorKind) {
 }
 
 #[test]
-fn an_error_is_a_loss_a_notice_or_a_counted_xrun() {
+fn an_error_is_a_loss_a_notice_or_a_counted_dropout() {
     let rig = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
     assert!(rig.output.next_event().is_none());
     for (error, lost) in [
@@ -51,7 +51,7 @@ fn an_error_is_a_loss_a_notice_or_a_counted_xrun() {
     rig.fake.error(Error::new(ErrorKind::Xrun));
     assert!(rig.output.next_event().is_none());
     let status = rig.output.status();
-    assert_eq!((status.xruns, status.events_lost), (2, 0));
+    assert_eq!((status.dropouts, status.events_lost), (2, 0));
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn a_flood_of_notices_does_not_hide_the_loss() {
     );
 }
 
-/// An xrun, a reroute and a loss from the thread that renders, inside the data callback.
+/// A dropout, a reroute and a loss from the thread that renders, inside the data callback.
 #[test]
 fn an_error_from_inside_the_data_callback_is_taken_without_allocating() {
     let fake = Fake::new();
@@ -95,7 +95,7 @@ fn an_error_from_inside_the_data_callback_is_taken_without_allocating() {
     );
     let mut buffer = [0.0_f32; 64];
     assert_no_alloc::assert_no_alloc(|| rig.call(&mut buffer));
-    assert_eq!(rig.output.status().xruns, 1);
+    assert_eq!(rig.output.status().dropouts, 1);
     assert_eq!(
         kind(rig.output.next_event()),
         (true, DeviceErrorKind::NotAvailable)
@@ -108,18 +108,18 @@ fn an_error_from_inside_the_data_callback_is_taken_without_allocating() {
 
 /// Whether `listener` was notified since it was last asked.
 fn notified(listener: &mut Listener) -> bool {
-    let mut cx = Context::from_waker(Waker::noop());
-    pin!(listener.notified()).poll(&mut cx).is_ready()
+    let mut context = Context::from_waker(Waker::noop());
+    pin!(listener.notified()).poll(&mut context).is_ready()
 }
 
 #[test]
-fn a_report_notifies_and_an_xrun_does_not() {
+fn a_report_notifies_and_a_dropout_does_not() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
     let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
     // Reported before there is a notifier.
     fake.error(Error::new(ErrorKind::DeviceChanged));
-    let output = output.with_notify(notifier);
+    let output = output.with_notifier(notifier);
     assert!(notified(&mut listener));
     assert!(output.next_event().is_some());
     fake.error(Error::new(ErrorKind::Xrun));
@@ -135,7 +135,7 @@ fn a_report_notifies_without_allocating() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
     let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
-    let _output = output.with_notify(notifier);
+    let _output = output.with_notifier(notifier);
     assert!(notified(&mut listener));
     let error = Error::new(ErrorKind::DeviceNotAvailable);
     assert_no_alloc::assert_no_alloc(|| fake.error(error));
@@ -147,8 +147,8 @@ fn a_report_notifies_without_allocating() {
 fn a_second_notifier_panics() {
     let (notifiers, _tick) = Notifiers::new();
     let Rig { output, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
-    let output = output.with_notify(notifiers.notifier().0);
-    let _ = output.with_notify(notifiers.notifier().0);
+    let output = output.with_notifier(notifiers.notifier().0);
+    let _ = output.with_notifier(notifiers.notifier().0);
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn a_stream_is_closed_once_its_callbacks_are_gone_and_keeps_its_last_report() {
     let (notifiers, _tick) = Notifiers::new();
     let (notifier, mut listener) = notifiers.notifier();
     let Rig { output, fake, .. } = play(ChannelMap::MONO, ramp(), 1, SampleFormat::F32, front());
-    let output = output.with_notify(notifier);
+    let output = output.with_notifier(notifier);
     fake.error(Error::new(ErrorKind::DeviceNotAvailable));
     assert!(notified(&mut listener));
     assert!(!output.is_closed());

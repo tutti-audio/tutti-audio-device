@@ -39,7 +39,9 @@ impl Player {
         let (metronome, controls) = Metronome::new(&transport);
         controls.level.store(Db::new(-20.0));
         let (click, speaker) = (NodeKey::new(1), NodeKey::new(2));
-        let added = graph.add(click, metronome).map_err(|e| e.to_string())?;
+        let added = graph
+            .add(click, metronome)
+            .map_err(|error| error.to_string())?;
         let [out] = added.audio_outputs().indices()?;
         let sink = graph.add_output(speaker, ChannelMap::MONO)?;
         graph.connect(Wire::audio(Port::new(click, out), sink))?;

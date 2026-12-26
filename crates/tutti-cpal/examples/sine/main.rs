@@ -32,8 +32,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     thread::sleep(Duration::from_secs(5));
     let status = output.status();
     println!(
-        "{} callbacks, {} frames, {} xruns, latency {:?}",
-        status.callbacks, status.frames, status.xruns, status.latency
+        "{} callbacks, {} frames, {} dropouts, latency {:?}",
+        status.callbacks, status.frames, status.dropouts, status.latency
     );
     Ok(())
 }

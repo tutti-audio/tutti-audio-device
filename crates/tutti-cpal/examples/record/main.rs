@@ -41,14 +41,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let (_file, report) = recorder.finish()?;
     println!(
         "{} frames, found {} after the punches, {} of them holes; lost {} at the tap, {} at the \
-         device and {} at the inlet; {} xruns",
+         device and {} at the inlet; {} dropouts",
         report.frames,
         report.delay,
         report.holes,
         report.tap_lost,
         report.input_dropped,
         report.inlet_lost,
-        report.xruns,
+        report.dropouts,
     );
     Ok(())
 }

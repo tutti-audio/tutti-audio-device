@@ -156,9 +156,12 @@ impl Room {
 
 /// The samples of a mono `f32` WAV file.
 fn samples(file: &[u8]) -> Vec<f32> {
-    let data = file.windows(4).position(|w| w == b"data").unwrap() + 8;
+    let data = file.windows(4).position(|bytes| bytes == b"data").unwrap() + 8;
     let (samples, _) = file[data..].as_chunks::<4>();
-    samples.iter().map(|&s| f32::from_le_bytes(s)).collect()
+    samples
+        .iter()
+        .map(|&bytes| f32::from_le_bytes(bytes))
+        .collect()
 }
 
 /// A player hears the output frame `into` frames after the punch in and answers it at once with
@@ -173,8 +176,11 @@ fn pulse_lands_on_its_frame(devices: Devices, into: usize) {
     let apart = devices.input_latency + devices.output_late + devices.output_latency;
     let nominal = (answered + frames(apart)) as f64;
     let pulse = (nominal * (1.0 + devices.drift * 1e-6)).round() as usize;
-    room.until_recorded(&mut recorder, move |n| if n == pulse { 0.9 } else { 0.0 })
-        .unwrap();
+    room.until_recorded(
+        &mut recorder,
+        move |frame| if frame == pulse { 0.9 } else { 0.0 },
+    )
+    .unwrap();
     let (file, report) = recorder.finish().unwrap();
     let take = samples(file.get_ref());
 
@@ -184,7 +190,7 @@ fn pulse_lands_on_its_frame(devices: Devices, into: usize) {
         report.tap_lost,
         report.input_dropped,
         report.inlet_lost,
-        report.xruns,
+        report.dropouts,
     ];
     assert_eq!(losses, [0; 5], "{report:?}");
     let (found, peak) = take

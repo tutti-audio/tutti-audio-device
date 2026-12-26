@@ -77,6 +77,7 @@ impl GraphOutput {
 /// # Which device plays
 ///
 /// The function is called every two seconds, and when a device is lost or is to be tried again.
+///
 /// * If a device does not open, for example because another program uses it, the next one plays. It
 ///   is not tried again while that one plays, since each try interrupts the sound, but when it was
 ///   gone and is back, or after [`reopen`](Self::reopen).
@@ -266,7 +267,7 @@ fn choose_routing(
         let output = outputs
             .iter()
             .find(|output| output.channels.channels().count() == chosen.len());
-        output.map(|output| Routing::to_channels(output.key, chosen))
+        output.map(|output| Routing::with_channels(output.key, chosen))
     } else {
         let mut routings = outputs
             .iter()
@@ -405,10 +406,10 @@ impl OutputClock {
         }
     }
 
-    /// Returns when `frame` is heard, or `None` if no device says so. See [`Status::instant_of`].
+    /// Returns when `frame` is heard, or `None` if no device says so. See [`Status::heard_at`].
     #[must_use]
-    pub fn instant_of(&self, frame: Frame) -> Option<Instant> {
-        self.status()?.instant_of(frame)
+    pub fn heard_at(&self, frame: Frame) -> Option<Instant> {
+        self.status()?.heard_at(frame)
     }
 
     /// Returns the frame that is heard at `at`, or `None` if no device says so. See

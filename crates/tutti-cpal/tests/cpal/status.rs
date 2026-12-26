@@ -106,17 +106,14 @@ fn a_status_states_latency_and_when_a_frame_is_heard() {
     let status = rig.output.status();
     let after = Instant::now();
     assert_eq!(status.latency, Some(ms(30)));
-    let heard = status.instant_of(Frame::new(0)).unwrap();
+    let heard = status.heard_at(Frame::new(0)).unwrap();
     assert!(before + ms(30) <= heard && heard <= after + ms(30));
-    assert_eq!(
-        status.instant_of(Frame::new(48_000)),
-        Some(heard + ms(1000))
-    );
+    assert_eq!(status.heard_at(Frame::new(48_000)), Some(heard + ms(1000)));
     assert_eq!(status.frame_at(heard + ms(10)), Some(Frame::new(480)));
 
     // A playback time before the callback's is no time.
     rig.fake.output(&mut buffer, ms(2000), ms(1999));
     let status = rig.output.status();
     assert_eq!(status.latency, None);
-    assert!(status.instant_of(Frame::new(0)).is_some());
+    assert!(status.heard_at(Frame::new(0)).is_some());
 }

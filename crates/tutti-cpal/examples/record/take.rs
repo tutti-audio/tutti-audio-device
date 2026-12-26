@@ -69,7 +69,7 @@ pub(crate) struct Report {
     /// take.
     pub(crate) inlet_lost: u64,
     /// Underruns and overruns of both streams.
-    pub(crate) xruns: u64,
+    pub(crate) dropouts: u64,
     /// The frames from the punches to where the take is in the tap's stamps.
     pub(crate) delay: u64,
 }
@@ -132,11 +132,13 @@ impl<W: Write + Seek> Recorder<W> {
         controls.level.store(Db::new(-20.0));
         let [mic, record, click, speaker, level] = [1, 2, 3, 4, 5].map(NodeKey::new);
 
-        let added = graph.add(mic, inlet).map_err(|e| e.to_string())?;
+        let added = graph.add(mic, inlet).map_err(|error| error.to_string())?;
         let [mic_out] = added.audio_outputs().indices()?;
-        let added = graph.add(record, tap).map_err(|e| e.to_string())?;
+        let added = graph.add(record, tap).map_err(|error| error.to_string())?;
         let [record_in] = added.audio_inputs().indices()?;
-        let added = graph.add(click, metronome).map_err(|e| e.to_string())?;
+        let added = graph
+            .add(click, metronome)
+            .map_err(|error| error.to_string())?;
         let [click_out] = added.audio_outputs().indices()?;
         let sink = graph.add_output(speaker, ChannelMap::MONO)?;
         graph.connect(Wire::audio(
@@ -146,7 +148,7 @@ impl<W: Write + Seek> Recorder<W> {
         graph.connect(Wire::audio(Port::new(click, click_out), sink))?;
         if monitor {
             let (gain, _controls) = Gain::new(ChannelMap::MONO, Db::new(-20.0));
-            let added = graph.add(level, gain).map_err(|e| e.to_string())?;
+            let added = graph.add(level, gain).map_err(|error| error.to_string())?;
             let [level_in, _control] = added.audio_inputs().indices()?;
             let [level_out] = added.audio_outputs().indices()?;
             graph.connect(Wire::audio(
@@ -235,7 +237,7 @@ impl<W: Write + Seek> Recorder<W> {
     /// been captured and both streams have stated a time.
     fn placed(&self) -> Option<u64> {
         let punch = Frame::new(self.punches.start);
-        let heard = self.output.status().instant_of(punch)?;
+        let heard = self.output.status().heard_at(punch)?;
         let input = self.input.status();
         let captured = input.accepted_frame(input.frame_at(heard)?)?;
         // The inlet's newest pair, carried to that input frame.
@@ -298,7 +300,7 @@ impl<W: Write + Seek> Recorder<W> {
             tap_lost: self.tap.losses().lost,
             input_dropped: input.dropped - take.input_dropped,
             inlet_lost: self.inlet.losses().lost - take.inlet_lost,
-            xruns: output.xruns + input.xruns,
+            dropouts: output.dropouts + input.dropouts,
             delay: take.first - self.punches.start,
         };
         Ok((self.file.finish()?, report))
