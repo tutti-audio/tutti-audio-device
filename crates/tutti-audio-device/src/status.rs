@@ -239,8 +239,8 @@ pub struct InputStatus {
     pub callbacks: u64,
     /// The number of frames those callbacks brought.
     pub frames: u64,
-    /// The number of frames dropped because the inlet's buffer had no room. The newest are the ones
-    /// dropped.
+    /// The number of frames dropped: those the inlet's buffer had no room for, the newest first to
+    /// go, and every frame recorded once the inlet's node is gone.
     pub dropped: u64,
     /// The total time spent inside the callback.
     pub busy: Duration,

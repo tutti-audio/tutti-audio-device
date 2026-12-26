@@ -194,3 +194,18 @@ impl Processor<f32> for CallsProcessor {
         (self.0)();
     }
 }
+
+#[test]
+fn frames_for_an_inlet_that_is_gone_are_counted_as_dropped() {
+    let device = TestDevice::new("Headset").with_channels(ChannelMap::MONO);
+    let rate = SampleRate::HZ_48000;
+    let (node, writer) = Inlet::<f32>::new(ChannelMap::MONO, Samples::new(1_000), rate);
+    let config = device.input_config(Some(rate)).unwrap();
+    let input = Input::open(&device, config, &[0], writer).unwrap();
+    input.play().unwrap();
+    drop(node);
+    // Both buffers fit the ring of 1000 frames, which no node reads.
+    assert!(device.record(&[0.5; 480]));
+    assert!(device.record(&[0.5; 1_000]));
+    assert_eq!(input.status().dropped, 1_480);
+}

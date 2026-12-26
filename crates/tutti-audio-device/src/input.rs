@@ -66,7 +66,7 @@ type NewResampler<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResample
 /// The inlet buffers what has arrived and the graph has not yet read. A *frame* is one value for
 /// every channel at one instant. Frames with no room in that buffer are dropped and counted in
 /// [`InputStatus::dropped`]. Once the inlet's node is gone the writer refuses every frame, and
-/// `dropped` does not count the frames that would have fitted in the buffer.
+/// all of them are counted there.
 ///
 /// # Delay from microphone to speaker
 ///
@@ -466,8 +466,10 @@ impl<F: Float> Capture<F> {
                 dropped += (count - fits) as u64;
                 if let Ok(view) = Interleaved::new(&chunk[..fits * inlet.count()], inlet) {
                     // There is room for the view, so it is refused only once the node is gone,
-                    // and then there is nothing to do with it.
-                    let _ = writer.push(view);
+                    // and then its frames are dropped too.
+                    if writer.push(view).is_err() {
+                        dropped += fits as u64;
+                    }
                 }
             };
             for frames in data.chunks(MAX_INPUT * width) {
