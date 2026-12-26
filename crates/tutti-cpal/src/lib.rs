@@ -53,6 +53,16 @@
 //! This crate has the devices, and [`tutti_audio_device`] has what is done with them: playing,
 //! recording, and finding out that a device is gone. Its page says which type to use for what.
 //!
+//! # Letting the user choose a device
+//!
+//! [`Device::outputs`] and [`Device::inputs`] list the devices for a menu. Save the
+//! [`Device::id`] of the chosen one, and find it again with [`Device::output`] or
+//! [`Device::input`]. With the `serde` feature the id can be part of the settings.
+//! [`Device::output_capabilities`] has the sample rates and buffer sizes to choose from.
+//!
+//! Whether it is a pair of headphones or a Bluetooth device is in cpal's description, which
+//! [`Device::as_cpal`] leads to. Many audio systems do not say it.
+//!
 //! # Which speaker is which channel
 //!
 //! cpal does not say it, so [`StreamConfig::channels`](tutti_audio_device::StreamConfig::channels)
@@ -109,11 +119,14 @@
 //! to build.
 #![forbid(unsafe_code)]
 
+mod capabilities;
 mod device;
 mod error;
 mod format;
+mod list;
 mod speakers;
 
+pub use capabilities::Capabilities;
 pub use device::Device;
 
 /// Runs the examples of the README as documentation tests.

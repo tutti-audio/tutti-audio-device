@@ -16,8 +16,8 @@ use tutti_graph::{Float, SampleRate, Samples};
 /// A sound card, or another device that the system plays on or records from.
 ///
 /// Give it to [`Output::open`](tutti_audio_device::Output::open) or
-/// [`Input::open`](tutti_audio_device::Input::open). For a device that the user chose from a list,
-/// make one from a [`cpal::Device`] with [`new`](Self::new).
+/// [`Input::open`](tutti_audio_device::Input::open). To let the user choose, list
+/// the [`outputs`](Self::outputs) or the [`inputs`](Self::inputs).
 ///
 /// # Examples
 ///
@@ -40,15 +40,19 @@ impl Device {
     ///
     /// # Examples
     ///
-    /// Listing the outputs, to let the user choose:
+    /// A name of ALSA that [`outputs`](Self::outputs) does not list:
     ///
     /// ```no_run
-    /// use tutti_cpal::cpal::traits::HostTrait;
+    /// use tutti_cpal::cpal::traits::{DeviceTrait, HostTrait};
     /// use tutti_cpal::{Device, cpal};
     ///
-    /// fn outputs() -> Result<Vec<Device>, cpal::Error> {
-    ///     let devices = cpal::default_host().output_devices()?;
-    ///     Ok(devices.map(Device::new).collect())
+    /// fn surround() -> Result<Option<Device>, cpal::Error> {
+    ///     let mut devices = cpal::default_host().output_devices()?;
+    ///     let is_surround = |device: &cpal::Device| {
+    ///         let id = device.id();
+    ///         id.is_ok_and(|id| id.id().starts_with("surround51:"))
+    ///     };
+    ///     Ok(devices.find(is_surround).map(Device::new))
     /// }
     /// ```
     #[must_use]
