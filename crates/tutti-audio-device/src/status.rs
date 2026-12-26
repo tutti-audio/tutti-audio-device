@@ -192,6 +192,8 @@ impl Status {
 ///
 /// Counts run since [`open`](crate::Input::open) and are never reset. Frames here are the
 /// device's, numbered from 0 at the first callback, and dropped frames are numbered with the rest.
+/// In a stream that [resamples](crate::Input::open_resampled) they are those that the device's
+/// become, at the inlet's rate.
 ///
 /// # Examples
 ///

@@ -42,7 +42,8 @@
 //!
 //! **To record from a device**, or to run a microphone through effects, open an [`Input`]. It
 //! pushes what the device records into an *inlet*, a node of [`tutti_nodes_inlet`] through
-//! which sound from outside enters a graph.
+//! which sound from outside enters a graph. For a device that does not have the graph's sample
+//! rate, use [`Input::open_resampled`].
 //!
 //! **To move to another device**, call [`Output::stop`], which returns the renderer, and open a
 //! new `Output` with it. If opening fails, the [`OpenError`] gives the renderer back too.

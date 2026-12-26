@@ -4,6 +4,7 @@ use crate::events::{self, Events, Reporter};
 use crate::guard::Guard;
 use crate::home::{self, Home, Lodging};
 use crate::output::with_buffer_size;
+use crate::resampler::{InputResampler, MAX_INPUT};
 use crate::status::{self, InputCounts, InputStatus, InputTally, Readings};
 use crate::{
     DeviceError, DeviceErrorKind, Event, InputDevice, OpenError, OpenErrorKind, StopError, Stream,
@@ -11,14 +12,14 @@ use crate::{
 };
 use std::time::Duration;
 use tutti_buffers::{Interleaved, Sample};
-use tutti_graph::Float;
+use tutti_graph::{Float, SampleRate};
 use tutti_nodes_inlet::InletWriter;
 use tutti_rt_notify::Notifier;
 use tutti_rt_scope::RealtimeScope;
 use web_time::Instant;
 
-/// The frames converted and pushed at once.
-const CHUNK: usize = 256;
+/// Makes the conversion from the rate of the device to that of the inlet, for its channels.
+type NewResampler<F> = fn(SampleRate, SampleRate, usize) -> Option<InputResampler<F>>;
 
 /// A device, such as a microphone or a line input, feeding sound into an audio graph.
 ///
@@ -105,7 +106,8 @@ impl<F: Float> Input<F> {
     /// One device channel may be picked more than once, so `&[0, 0]` feeds a mono microphone into
     /// both channels of a stereo inlet. Call [`play`](Self::play) to start.
     ///
-    /// The stream's sample rate (frames per second) must be the rate the inlet was made for. Some
+    /// The stream's sample rate (frames per second) must be the rate the inlet was made for. For a
+    /// device that does not have that rate, use [`open_resampled`](Self::open_resampled). Some
     /// backends resample internally, such as ALSA's `plug` devices, so a rate that a device lists
     /// does not show that its converter runs at that rate.
     ///
@@ -126,9 +128,71 @@ impl<F: Float> Input<F> {
         channels: &[u16],
         writer: InletWriter<F>,
     ) -> Result<Self, OpenError<InletWriter<F>>> {
+        Self::open_with(device, config, channels, writer, None)
+    }
+
+    /// Creates a stream, not yet recording, that pushes what `device` records into `writer`, at
+    /// another sample rate than the inlet's.
+    ///
+    /// It is [`open`](Self::open), but `config.sample_rate` can be any that the device has. If it
+    /// is the inlet's rate, nothing is resampled and the two do the same.
+    ///
+    /// Use it for a microphone that does not have the graph's rate, such as many headsets. The
+    /// conversion delays the sound by about 130 frames of the lower rate (8 ms at 16 kHz), and
+    /// removes what is close to half of that rate or above it.
+    ///
+    /// The frames of an [`InputStatus`] are the inlet's, as in every stream, and its times include
+    /// the delay.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`open`](Self::open), except that [`OpenErrorKind::Rate`] means that one of the
+    /// rates is not a whole number of hertz, or more than 64 times the other.
+    ///
+    /// # Examples
+    ///
+    /// Recording a microphone into a graph of any rate:
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::tutti_nodes_inlet::InletWriter;
+    /// use tutti_audio_device::{Input, InputDevice};
+    ///
+    /// fn record(
+    ///     microphone: &impl InputDevice,
+    ///     writer: InletWriter<f32>,
+    /// ) -> Result<Input<f32>, Box<dyn std::error::Error>> {
+    ///     // At the inlet's rate if the microphone has it.
+    ///     let config = microphone.input_config(Some(writer.sample_rate()))?;
+    ///     let input = Input::open_resampled(microphone, config, &[0], writer)?;
+    ///     input.play()?;
+    ///     Ok(input)
+    /// }
+    /// ```
+    pub fn open_resampled<D: InputDevice + ?Sized>(
+        device: &D,
+        config: StreamConfig,
+        channels: &[u16],
+        writer: InletWriter<F>,
+    ) -> Result<Self, OpenError<InletWriter<F>>>
+    where
+        F: rubato::Sample,
+    {
+        Self::open_with(device, config, channels, writer, Some(InputResampler::new))
+    }
+
+    fn open_with<D: InputDevice + ?Sized>(
+        device: &D,
+        config: StreamConfig,
+        channels: &[u16],
+        writer: InletWriter<F>,
+        resampler: Option<NewResampler<F>>,
+    ) -> Result<Self, OpenError<InletWriter<F>>> {
         let rate = writer.sample_rate();
         let inlet = writer.map().channels().count();
-        let refusal = if config.sample_rate != rate {
+        let is_same = config.sample_rate == rate;
+        let resampler = resampler.filter(|_| !is_same);
+        let resampler = resampler.and_then(|new| new(config.sample_rate, rate, inlet));
+        let refusal = if !is_same && resampler.is_none() {
             Some(OpenErrorKind::Rate {
                 device: config.sample_rate,
                 graph: rate,
@@ -170,7 +234,8 @@ impl<F: Float> Input<F> {
             writer,
             channels: channels.to_vec(),
             width: config.channels.channels().count(),
-            chunk: vec![F::SILENCE; CHUNK * inlet],
+            chunk: vec![F::SILENCE; MAX_INPUT * inlet],
+            resampler,
             tally,
             guard: Guard::new(),
         };
@@ -309,8 +374,10 @@ struct Capture<F: Float> {
     channels: Vec<u16>,
     /// Device channels in a frame.
     width: usize,
-    /// [`CHUNK`] frames of the inlet's width, interleaved.
+    /// [`MAX_INPUT`] frames of the inlet's width, interleaved.
     chunk: Vec<F>,
+    /// If the device has another sample rate than the inlet.
+    resampler: Option<InputResampler<F>>,
     tally: InputTally,
     guard: Guard,
 }
@@ -329,21 +396,60 @@ impl<F: Float> Capture<F> {
             channels,
             width,
             chunk,
+            resampler,
             tally,
             guard,
         } = self;
         let width = (*width).max(1);
-        // A time of recording after the callback's own is no time.
-        let timing = time
-            .called
-            .checked_sub(time.recorded)
-            .map(|latency| (latency, time.recorded));
-        tally.start(data.len() / width, timing);
+        let device_frames = data.len() / width;
+        // The frames of the inlet, and how much earlier than the device's the first was recorded.
+        let (frames, delay) = match resampler {
+            Some(resampler) => (resampler.frames(device_frames), resampler.delay()),
+            None => (device_frames, Duration::ZERO),
+        };
+        // A time of recording after the callback's own is no time, nor is one before the clock's
+        // start, which the first frames of a converted stream can have.
+        let latency = time.called.checked_sub(time.recorded);
+        let recorded = time.recorded.checked_sub(delay);
+        let timing = latency.map(|latency| latency + delay).zip(recorded);
+        tally.start(frames, timing);
 
         let mut dropped = 0;
         guard.run(chunk, F::SILENCE, report, |chunk| {
             let inlet = writer.map().channels();
-            for frames in data.chunks(CHUNK * width) {
+            let mut push = |chunk: &[F]| {
+                let count = chunk.len() / inlet.count().max(1);
+                // What fits, the oldest first; the ring takes whole pushes only.
+                let fits = count.min(writer.remaining_capacity().get());
+                dropped += (count - fits) as u64;
+                if let Ok(view) = Interleaved::new(&chunk[..fits * inlet.count()], inlet) {
+                    // There is room for the view, so it is refused only once the node is gone,
+                    // and then there is nothing to do with it.
+                    let _ = writer.push(view);
+                }
+            };
+            for frames in data.chunks(MAX_INPUT * width) {
+                if let Some(resampler) = resampler {
+                    let count = frames.len() / width;
+                    let (planes, count) = resampler.process(count, |index, plane| {
+                        let channel = usize::from(channels[index]);
+                        let values = frames.iter().skip(channel).step_by(width);
+                        for (sample, &value) in plane.iter_mut().zip(values) {
+                            *sample = from_device(value).convert_to::<F>();
+                        }
+                    });
+                    for start in (0..count).step_by(MAX_INPUT) {
+                        let end = count.min(start + MAX_INPUT);
+                        for (index, plane) in planes.iter().enumerate() {
+                            let samples = chunk.iter_mut().skip(index).step_by(inlet.count());
+                            for (sample, &value) in samples.zip(&plane[start..end]) {
+                                *sample = value;
+                            }
+                        }
+                        push(&chunk[..(end - start) * inlet.count()]);
+                    }
+                    continue;
+                }
                 let mut count = 0;
                 for (to, from) in chunk
                     .chunks_mut(inlet.count())
@@ -354,15 +460,7 @@ impl<F: Float> Capture<F> {
                     }
                     count += 1;
                 }
-                // What fits, the oldest first; the ring takes whole pushes only.
-                let fits = count.min(writer.remaining_capacity().get());
-                dropped += (count - fits) as u64;
-                let Ok(view) = Interleaved::new(&chunk[..fits * inlet.count()], inlet) else {
-                    continue;
-                };
-                // There is room for the view, so it is refused only once the node is gone,
-                // and then there is nothing to do with it.
-                let _ = writer.push(view);
+                push(&chunk[..count * inlet.count()]);
             }
         });
         tally.finish(began.elapsed(), dropped);

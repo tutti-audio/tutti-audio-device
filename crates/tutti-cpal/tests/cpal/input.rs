@@ -16,13 +16,13 @@ use tutti_cpal::tutti_audio_device::web_time::Instant;
 use tutti_cpal::tutti_audio_device::{DeviceErrorKind, Event, Input, OpenErrorKind, StreamConfig};
 
 /// A graph that plays an inlet, and the inlet's writer.
-struct Mic {
+pub(crate) struct Mic {
     renderer: Renderer<f32>,
     // Dropped after `renderer`, which holds the inlet's node.
     _graph: Graph<f32>,
 }
 
-fn inlet(map: ChannelMap, capacity: usize) -> (Mic, InletWriter<f32>) {
+pub(crate) fn inlet(map: ChannelMap, capacity: usize) -> (Mic, InletWriter<f32>) {
     let parts = Graph::<f32>::builder()
         .sample_rate(SampleRate::HZ_48000)
         .workers(0)
@@ -50,7 +50,7 @@ fn inlet(map: ChannelMap, capacity: usize) -> (Mic, InletWriter<f32>) {
 
 impl Mic {
     /// The graph's next `frames` frames, one `Vec` for each channel.
-    fn render(&mut self, frames: usize) -> Vec<Vec<f32>> {
+    pub(crate) fn render(&mut self, frames: usize) -> Vec<Vec<f32>> {
         let mut channels: Vec<Vec<f32>> = Vec::new();
         self.renderer
             .render(Samples::new(frames), |offset, _, planes| {
