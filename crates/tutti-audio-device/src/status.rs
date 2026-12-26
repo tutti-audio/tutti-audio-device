@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use std::cell::Cell;
 use std::time::Duration;
 use tutti_graph::{Frame, SampleRate, Samples, Seconds};
+use tutti_nodes_inlet::InletPosition;
 use tutti_rt_seqlock::{SeqLockReader, SeqLockWriter};
 use web_time::Instant;
 
@@ -336,6 +337,21 @@ impl InputStatus {
         let frame = frame.get();
         (self.last_drop_end <= frame && frame < self.ended_frames)
             .then(|| self.accepted_before + frame - self.dropped_frames)
+    }
+
+    /// Returns the frame of the graph at which the inlet plays what was recorded at `at`.
+    ///
+    /// `position` is what the inlet played last, from
+    /// [`InletPositions::latest`](tutti_nodes_inlet::InletPositions::latest). An
+    /// [`InputClock`](crate::InputClock) does the same without it, and
+    /// [explains](crate::InputClock::graph_frame_at) what the frame is good for and when it is
+    /// `None`.
+    #[must_use]
+    pub fn graph_frame_at(&self, at: Instant, position: InletPosition) -> Option<Frame> {
+        let recorded = self.inlet_frame(self.frame_at(at)?)?;
+        let input_distance = recorded as f64 - position.input.get();
+        let frame = position.output.get() as f64 + input_distance / position.ratio.get();
+        (frame >= 0.0).then(|| Frame::new(frame.round() as u64))
     }
 }
 
@@ -721,6 +737,8 @@ mod tests {
     //! The arithmetic of times and load, over constructed times.
 
     use super::*;
+    use tutti_nodes_inlet::ClockRatio;
+    use tutti_units::SampleSpan;
 
     const RATE: SampleRate = SampleRate::HZ_48000;
 
@@ -820,5 +838,41 @@ mod tests {
         assert_eq!(status.over_budget, 1);
         assert_eq!(status.clipped, 3);
         assert_eq!(status.unrouted, 1);
+    }
+
+    #[test]
+    fn a_recorded_moment_is_carried_at_the_ratio_of_the_clocks() {
+        let now = Instant::now();
+        let status = InputStatus {
+            callbacks: 1,
+            frames: 200_000,
+            dropped_frames: 0,
+            busy: Duration::ZERO,
+            dropouts: 0,
+            events_lost: 0,
+            latency: None,
+            captured_frame: Some(TimedFrame {
+                frame: 0,
+                at: now,
+                rate: RATE,
+            }),
+            ended_frames: 200_000,
+            last_drop_end: 0,
+            accepted_before: 0,
+        };
+        let position = InletPosition {
+            output: Frame::new(500_000),
+            input: SampleSpan::clamped(100_100.0),
+            ratio: ClockRatio::clamped(1.001),
+        };
+        let frame_after = |frames: f64| {
+            let at = now + Duration::from_secs_f64(frames / RATE.get());
+            status.graph_frame_at(at, position).map(Frame::get)
+        };
+        assert_eq!(frame_after(100_100.0), Some(500_000));
+        // 100,100 frames of the input are 100,000 of the output.
+        assert_eq!(frame_after(0.0), Some(400_000));
+        assert_eq!(frame_after(199_999.0), Some(599_799));
+        assert_eq!(frame_after(200_000.0), None);
     }
 }

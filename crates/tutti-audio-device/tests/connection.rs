@@ -8,13 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::{ChannelCount, ChannelMap, SoundSystem};
-use tutti_audio_device::tutti_graph::{Float, Frame, Graph, NodeKey, SampleRate, Samples, Seconds};
+use tutti_audio_device::tutti_graph::{
+    Float, Frame, Graph, NodeKey, Port, SampleRate, Samples, Seconds, Wire,
+};
 use tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, DeviceErrorKind, DeviceId,
-    GraphOutput, InputConnection, OutputCallback, OutputClock, OutputConnection, OutputDevice,
-    Reporter, StopError, Stream, StreamConfig, TestDevice,
+    GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock, OutputConnection,
+    OutputDevice, Reporter, StopError, Stream, StreamConfig, TestDevice,
 };
 
 const SPEAKERS: NodeKey = NodeKey::new(1);
@@ -1161,4 +1163,155 @@ fn an_input_records_the_channels_that_were_chosen() {
             ConnectionError::ChannelMismatch { .. }
         ))
     ));
+}
+
+/// A graph that plays what it records, both on devices of the test.
+struct Monitor {
+    input: InputConnection<f32>,
+    output: OutputConnection<f32>,
+    speaker: TestDevice,
+    /// Everything the speaker got, on its first channel.
+    played: Vec<f32>,
+    now: Instant,
+    _graph: Graph<f32>,
+}
+
+impl Monitor {
+    fn new(microphones: &[&TestDevice]) -> Self {
+        const MICROPHONE: NodeKey = NodeKey::new(2);
+        let (inlet, writer) =
+            Inlet::<f32>::new(ChannelMap::MONO, Samples::new(48_000), SampleRate::HZ_48000);
+        let mut parts = Graph::<f32>::builder().build().unwrap();
+        let added = parts.graph.add(MICROPHONE, inlet).unwrap();
+        let [heard] = added.audio_outputs().indices().unwrap();
+        let speakers = parts.graph.add_output(SPEAKERS, ChannelMap::MONO).unwrap();
+        let wire = Wire::audio(Port::new(MICROPHONE, heard), speakers);
+        parts.graph.connect(wire).unwrap();
+        parts.graph.commit().unwrap();
+        let speaker = device("speaker").with_channels(ChannelMap::MONO);
+        let (found, outputs) = (
+            speaker.clone(),
+            [GraphOutput::new(SPEAKERS, ChannelMap::MONO)],
+        );
+        let microphones: Vec<_> = microphones.iter().copied().cloned().collect();
+        let config = ConnectionConfig::new;
+        let mut monitor = Self {
+            input: InputConnection::new(writer, config(), move || microphones.clone()),
+            output: OutputConnection::new(parts.renderer, outputs, config(), move || {
+                [found.clone()]
+            }),
+            speaker,
+            played: Vec::new(),
+            now: Instant::now(),
+            _graph: parts.graph,
+        };
+        monitor.poll();
+        monitor
+    }
+
+    fn poll(&mut self) {
+        for _ in 0..3 {
+            let _ = self.input.poll(self.now);
+            let _ = self.output.poll(self.now);
+        }
+    }
+
+    fn play(&mut self, frames: usize) {
+        self.played.extend(self.speaker.render(frames).unwrap());
+    }
+
+    /// The frame of the loudest sample played since frame `from`.
+    fn loudest_frame(&self, from: usize) -> u64 {
+        let (index, sample) = self.played[from..]
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap();
+        assert!(sample.abs() > 0.1, "no click was played");
+        (from + index) as u64
+    }
+}
+
+/// A click at `frame` of `frames` recorded ones.
+fn click(frame: usize, frames: usize) -> Vec<f32> {
+    let mut samples = vec![0.0; frames];
+    samples[frame] = 1.0;
+    samples
+}
+
+/// Checks that `clock` finds what was recorded `ago` at `frame` of the graph.
+///
+/// The clock of a test device stands still while the test runs, so what was recorded `ago` is
+/// a little later for a clock that is read a little later.
+fn assert_found_at(clock: &InputClock, ago: Duration, frame: u64) {
+    let now = Instant::now();
+    let found = clock.graph_frame_at(now - ago).unwrap().get();
+    let slack = (now.elapsed().as_secs_f64() * 48_000.0).ceil() as u64 + 1;
+    assert!(
+        (frame - slack.min(frame)..=frame + 1).contains(&found),
+        "found at {found} and not at {frame}, with {slack} frames of slack"
+    );
+}
+
+#[test]
+fn a_clock_finds_a_recorded_click_in_the_graph() {
+    let microphone = device("microphone")
+        .with_channels(ChannelMap::MONO)
+        .with_latency(ms(7));
+    microphone.advance(ms(100));
+    let mut monitor = Monitor::new(&[&microphone]);
+    let clock = monitor.input.clock();
+    // The graph has rendered 4,800 frames before the first sound comes in.
+    monitor.play(4_800);
+    microphone.record(&click(1_520, 2_000));
+    // The click is 480 frames before the end, which is itself 7 ms old.
+    let ago = ms(10 + 7);
+    let unplayed = clock.graph_frame_at(Instant::now() - ago);
+    assert_eq!(unplayed, None, "the inlet has not played");
+
+    monitor.play(1_000);
+    assert_found_at(&clock, ago, 4_800 + 1_520);
+    monitor.play(1_000);
+    assert_eq!(monitor.loudest_frame(0), 4_800 + 1_520);
+    assert_found_at(&clock, ago, 4_800 + 1_520);
+
+    let later = Instant::now() + ms(1_000);
+    assert_eq!(clock.graph_frame_at(later), None, "not recorded yet");
+}
+
+#[test]
+fn a_clock_finds_a_click_from_the_next_device() {
+    let first = device("first").with_channels(ChannelMap::MONO);
+    let second = device("second")
+        .with_channels(ChannelMap::MONO)
+        .with_sample_rates([SampleRate::HZ_96000]);
+    let mut monitor = Monitor::new(&[&first, &second]);
+    let clock = monitor.input.clock();
+    first.record(&[0.0; 700]);
+    monitor.play(700);
+    first.unplug();
+    monitor.poll();
+    assert_eq!(monitor.input.device().unwrap().name, "second");
+
+    // It is converted to 48 kHz, which delays the click.
+    second.record(&click(3_200, 8_000));
+    monitor.play(2_500);
+    assert_found_at(&clock, ms(50), monitor.loudest_frame(700));
+}
+
+#[test]
+fn a_clock_does_not_guess_where_a_recording_is_after_frames_were_dropped() {
+    let microphone = device("microphone").with_channels(ChannelMap::MONO);
+    let mut monitor = Monitor::new(&[&microphone]);
+    let clock = monitor.input.clock();
+    microphone.record(&[0.5; 1_000]);
+    monitor.play(500);
+    assert_found_at(&clock, ms(10), 520);
+    microphone.record(&[0.5; 60_000]);
+    assert!(clock.status().unwrap().dropped_frames > 0);
+    assert_eq!(clock.graph_frame_at(Instant::now() - ms(10)), None);
+    microphone.unplug();
+    monitor.poll();
+    let without_device = clock.graph_frame_at(Instant::now() - ms(10));
+    assert_eq!(without_device, None);
 }
