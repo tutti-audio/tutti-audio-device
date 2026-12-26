@@ -464,7 +464,8 @@ impl<F: Float> Output<F> {
     ///
     /// * [`StopError::Panicked`] if the callback panicked. The renderer is dropped here.
     /// * [`StopError::NotReturned`] if the backend still has the callback when the wait ends. The
-    ///   renderer stays with the backend, as when an `Output` is dropped.
+    ///   renderer stays with the backend, as when an `Output` is dropped. In a web page
+    ///   it means that the callback panicked.
     ///
     /// # Examples
     ///

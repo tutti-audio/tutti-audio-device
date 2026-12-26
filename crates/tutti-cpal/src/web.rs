@@ -5,12 +5,18 @@ use js_sys::Reflect;
 use std::cell::Cell;
 use std::time::Duration;
 use tutti_audio_device::tutti_graph::Samples;
+use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{DeviceError, Stream};
+
+/// Between two requests to play while the user has done nothing. The browser keeps each request
+/// until it grants it.
+const REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct WebStream {
     stream: CpalStream,
     /// Whether it is to play, which the browser was asked for.
     is_playing: Cell<bool>,
+    last_request: Cell<Option<Instant>>,
 }
 
 impl WebStream {
@@ -18,16 +24,24 @@ impl WebStream {
         Self {
             stream,
             is_playing: Cell::new(false),
+            last_request: Cell::new(None),
         }
     }
 }
 
 impl Stream for WebStream {
     fn play(&self) -> Result<(), DeviceError> {
-        // The browser keeps each request until it grants it, so it gets no more before it can.
-        if self.is_waiting_for_user() && !has_user_acted() {
+        // Not only after the user has acted: a page in a frame may play after a click on the page
+        // around it, and is not told of that.
+        let now = Instant::now();
+        let is_too_early = self
+            .last_request
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < REQUEST_INTERVAL);
+        if self.is_waiting_for_user() && is_too_early && !has_user_acted() {
             return Ok(());
         }
+        self.last_request.set(Some(now));
         self.stream.play()?;
         self.is_playing.set(true);
         Ok(())

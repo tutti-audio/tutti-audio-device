@@ -89,7 +89,7 @@ pub enum StopError {
     #[error("the callback panicked")]
     Panicked,
     /// The backend did not drop the stream's callback in the time `stop` waits, so the renderer or
-    /// writer is still with the backend.
+    /// writer is still with the backend. In a web page it means that the callback panicked.
     #[error("the backend did not drop the stream's callback")]
     NotReturned,
 }

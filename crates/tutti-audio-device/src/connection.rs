@@ -272,7 +272,8 @@ pub struct OpenDevice {
     pub name: String,
     /// Its id, if it has one.
     pub id: Option<DeviceId>,
-    /// What it was opened with. A device that refused the buffer size has another one.
+    /// What it was opened with. A device that refused the buffer size has another one, and so has
+    /// one whose buffers are all longer or shorter.
     ///
     /// If the sample rate is not the graph's, the sound is converted.
     pub config: StreamConfig,
@@ -643,7 +644,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         } = &mut self.state
         {
             if is_waiting_for_user {
-                stall_timer.restart();
+                // The timer starts at its first poll, after this.
                 if let Err(error) = stream.ask_again() {
                     loss = Some(error.into());
                 }

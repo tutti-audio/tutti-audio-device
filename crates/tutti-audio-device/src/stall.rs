@@ -70,11 +70,6 @@ impl StallTimer {
         }
     }
 
-    /// Starts the wait again, as if no call had been made.
-    pub(crate) const fn restart(&mut self) {
-        self.last_change = None;
-    }
-
     /// Returns `true` if `callbacks` has not changed for the timer's timeout, as of `now`.
     ///
     /// `callbacks` is [`OutputStatus::callbacks`](crate::OutputStatus::callbacks). The first call

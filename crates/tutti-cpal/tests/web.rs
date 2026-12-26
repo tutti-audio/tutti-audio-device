@@ -93,9 +93,10 @@ async fn a_buffer_lasts_as_long_at_a_higher_rate() {
     assert_eq!(output.status().frames, 2 * 8192);
 }
 
-/// Chrome keeps each request until the click.
+/// Chrome keeps each request until the click. A page in a frame is not told of a click around it, so
+/// the requests must not end.
 #[wasm_bindgen_test]
-async fn the_browser_is_asked_once_before_the_click() {
+async fn the_browser_is_asked_once_a_second_before_the_click() {
     let count = |code: &str| js_sys::Function::new_no_args(code).call0(&js_sys::global());
     count(
         "globalThis.requests = 0; const resume = AudioContext.prototype.resume; \
@@ -107,4 +108,9 @@ async fn the_browser_is_asked_once_before_the_click() {
         output.play().unwrap();
     }
     assert_eq!(count("return requests").unwrap().as_f64(), Some(1.0));
+    sleep(Duration::from_millis(1100)).await;
+    for _ in 0..10 {
+        output.play().unwrap();
+    }
+    assert_eq!(count("return requests").unwrap().as_f64(), Some(2.0));
 }

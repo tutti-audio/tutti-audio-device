@@ -7,7 +7,8 @@
 //!
 //! The callback runs on the page's only thread, so the lock is free, except after a panic in the
 //! callback: that ends the callback with the lock. Nothing here waits for it, since a page cannot
-//! wait. The state is then lost.
+//! wait. The state is then lost. It would also be lost if a backend rendered on another thread and
+//! were rendering at that moment, which cpal's WebAudio does not.
 
 use std::sync::{Arc, Mutex};
 

@@ -392,7 +392,8 @@ impl<F: Float> Input<F> {
     ///
     /// * [`StopError::Panicked`] if the callback panicked. The writer is dropped here.
     /// * [`StopError::NotReturned`] if the backend still has the callback when the wait ends. The
-    ///   writer stays with the backend.
+    ///   writer stays with the backend. In a web page
+    ///   it means that the callback panicked.
     ///
     /// # Examples
     ///
