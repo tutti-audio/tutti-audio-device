@@ -1590,6 +1590,9 @@ struct Lookups {
     connection: OutputConnection<f32>,
     /// Whether the chosen device is there.
     is_plugged_in: Arc<AtomicBool>,
+    /// The devices that are listed without being asked for.
+    others: DeviceList,
+    events: Vec<ConnectionEvent>,
     asked_at: Arc<Mutex<Vec<u64>>>,
     seconds: Arc<Mutex<u64>>,
     start: Instant,
@@ -1599,6 +1602,11 @@ struct Lookups {
 
 impl Lookups {
     fn new(chosen: &TestDevice, others: &[&TestDevice]) -> Self {
+        let config = ConnectionConfig::new().device(chosen.id());
+        Self::with_config(chosen, others, config)
+    }
+
+    fn with_config(chosen: &TestDevice, others: &[&TestDevice], config: ConnectionConfig) -> Self {
         let mut parts = Graph::<f32>::builder().build().unwrap();
         parts
             .graph
@@ -1608,13 +1616,14 @@ impl Lookups {
         let is_plugged_in = Arc::new(AtomicBool::new(false));
         let asked_at = Arc::new(Mutex::new(Vec::new()));
         let seconds = Arc::new(Mutex::new(0));
-        let others: Vec<_> = others.iter().copied().cloned().collect();
+        let others: DeviceList = Arc::new(Mutex::new(others.iter().copied().cloned().collect()));
         let find_devices = {
+            let others = Arc::clone(&others);
             let chosen = chosen.clone();
             let is_plugged_in = Arc::clone(&is_plugged_in);
             let (asked_at, seconds) = (Arc::clone(&asked_at), Arc::clone(&seconds));
             move |wanted: Option<&DeviceId>| {
-                let mut devices = others.clone();
+                let mut devices = others.lock().clone();
                 if wanted == Some(&chosen.id()) {
                     asked_at.lock().push(*seconds.lock());
                     if is_plugged_in.load(Relaxed) {
@@ -1624,12 +1633,13 @@ impl Lookups {
                 devices
             }
         };
-        let config = ConnectionConfig::new().device(chosen.id());
         let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
         let start = Instant::now();
         Self {
             connection: OutputConnection::new(parts.renderer, [speakers], config, find_devices),
             is_plugged_in,
+            others,
+            events: Vec::new(),
             asked_at,
             seconds,
             start,
@@ -1642,10 +1652,13 @@ impl Lookups {
     /// the chosen device was asked for meanwhile.
     fn run_to(&mut self, seconds: u64, playing: &[&TestDevice]) -> Vec<u64> {
         let end = self.start + ms(1_000 * seconds);
-        loop {
+        // Bounded, so that a connection that never waits fails the test.
+        for _ in 0..100_000 {
             *self.seconds.lock() = (self.now - self.start).as_secs();
             let next = self.connection.poll(self.now).unwrap();
-            while self.connection.next_event().is_some() {}
+            let connection = &mut self.connection;
+            self.events
+                .extend(std::iter::from_fn(|| connection.next_event()));
             if next > end {
                 break;
             }
@@ -1806,4 +1819,110 @@ fn a_choice_that_is_taken_back_while_the_sound_fades_is_reported_once() {
         .set_config(ConnectionConfig::new().device(a.id()), app.now);
     assert_eq!(app.run(ms(3_000), &[&a]), ["opened a", "running"]);
     assert_eq!(b.open_count(), 0);
+}
+
+#[test]
+fn a_chosen_device_that_does_not_open_is_asked_for_less_and_less_often() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    let asked = lookups.run_to(150, &[&other]);
+    assert_eq!(asked, [0, 2, 6, 14, 30, 62, 122]);
+    assert_eq!(lookups.connection.device().unwrap().name, "other");
+    // It stays in the list meanwhile, and the list does not change to and fro.
+    assert_eq!(lookups.connection.devices().len(), 2);
+    let events = std::mem::take(&mut lookups.events);
+    let changes = events
+        .iter()
+        .filter(|event| **event == ConnectionEvent::DevicesChanged);
+    assert_eq!(changes.count(), 0, "{events:?}");
+}
+
+#[test]
+fn new_settings_and_a_new_device_ask_for_the_chosen_one_at_once() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(40, &[&other]);
+    // The next lookup would be 62 seconds after the start.
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .latency_offset(Seconds::new(0.01));
+    lookups.connection.set_config(config, lookups.now);
+    let asked = lookups.run_to(50, &[&other]);
+    assert!(matches!(asked[..], [39..=42, ..]), "{asked:?}");
+    lookups.others.lock().push(new.clone());
+    let asked = lookups.run_to(54, &[&other]);
+    assert!(matches!(asked[..], [50..=52, ..]), "{asked:?}");
+}
+
+#[test]
+fn a_chosen_device_alone_is_tried_at_each_lookup() {
+    let chosen = device("chosen");
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .without_fallback();
+    let mut lookups = Lookups::with_config(&chosen, &[], config);
+    lookups.is_plugged_in.store(true, Relaxed);
+    assert_eq!(lookups.run_to(20, &[]), [0, 2, 6, 14]);
+    // The reason stays, although the searches between the lookups find nothing.
+    let events = std::mem::take(&mut lookups.events);
+    assert!(
+        matches!(
+            events[..],
+            [ConnectionEvent::Lost {
+                error: ConnectionError::Device(_),
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+    chosen.refuse_to_open(None);
+    assert_eq!(lookups.run_to(31, &[&chosen]), [30]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_opens_again_after_it_worked_is_not_delayed() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(20, &[&chosen]);
+    chosen.report_error(DeviceErrorKind::Invalidated);
+    assert!(!lookups.run_to(21, &[&chosen]).is_empty());
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn new_settings_try_a_chosen_device_at_once_if_nothing_plays() {
+    let chosen = device("chosen");
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .without_fallback();
+    let mut lookups = Lookups::with_config(&chosen, &[], config.clone());
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(40, &[]);
+    // It would be tried again 62 seconds after the start.
+    chosen.refuse_to_open(None);
+    let config = config.latency_offset(Seconds::new(0.01));
+    lookups.connection.set_config(config, lookups.now);
+    lookups.run_to(43, &[&chosen]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_the_search_lists_by_itself_leaves_the_list_with_it() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&chosen, &other]);
+    lookups.run_to(15, &[&other]);
+    lookups.others.lock().remove(0);
+    // The next lookup is 30 seconds after the start, and the list does not wait for it.
+    assert_eq!(lookups.run_to(19, &[&other]), [0; 0]);
+    let listed = lookups.connection.devices();
+    assert!(listed.iter().all(|one| one.name != "chosen"), "{listed:?}");
 }

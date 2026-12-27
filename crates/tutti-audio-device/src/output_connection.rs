@@ -87,9 +87,10 @@ impl GraphOutput {
 /// [without a fallback](ConnectionConfig::without_fallback) the others are left out.
 ///
 /// The function gets the id of the chosen device when that one is to be looked up: not while it
-/// runs, and while it is missing less and less often, after 2, 4, 8 and so on up to every 60
-/// seconds. So a device that costs much to look for, such as one of another audio system, can be
-/// left out of what the function lists by itself.
+/// runs, and while it is missing or does not open less and less often, after 2, 4, 8 and so on up
+/// to every 60 seconds. A change of the configuration, or of the other devices that the function
+/// lists, asks for it at once. So a device that costs much to look for, such as one of another
+/// audio system, can be left out of what the function lists by itself.
 ///
 /// * If a device does not open, for example because another program uses it, the next one plays. It
 ///   is not tried again while that one plays, since each try interrupts the sound, but when it was

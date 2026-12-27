@@ -16,7 +16,7 @@ use web_time::Instant;
 
 /// Between two looks at which devices there are.
 const SEARCH_INTERVAL: Duration = Duration::from_secs(2);
-/// The longest wait between two lookups of a chosen device that is missing.
+/// The longest wait between two lookups of a chosen device that is missing or does not open.
 const MAX_LOOKUP_DELAY: Duration = Duration::from_secs(60);
 /// Between two looks at how the device does.
 const CHECK_INTERVAL: Duration = Duration::from_millis(50);
@@ -582,10 +582,18 @@ pub(crate) struct DeviceConnection<S: DeviceStream> {
     is_end_reported: bool,
     /// What a device that was lost did not play, if the connection ended with it.
     ended_unheard: Option<Range<Frame>>,
-    /// When to look the chosen device up again while it is missing. `None` is at the next search.
+    /// When to look the chosen device up again, while it is missing or does not open. `None` is
+    /// at the next search.
     next_lookup: Option<Instant>,
-    /// The wait after the next lookup that does not find it.
+    /// The wait after the next time that it is missing or does not open.
     lookup_delay: Duration,
+    /// Whether the chosen device was among those of the last search that did not ask for it.
+    is_chosen_listed_unasked: bool,
+    /// Whether the chosen device is there, as far as is known, but the last search did not ask for
+    /// it.
+    is_chosen_hidden: bool,
+    /// What the last search found beside the chosen device, in no order.
+    other_devices: Option<Vec<ListedDevice>>,
     /// What the last search found, or `None` before the first one.
     listed_devices: Option<Vec<ListedDevice>>,
 }
@@ -615,6 +623,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
             ended_unheard: None,
             next_lookup: None,
             lookup_delay: SEARCH_INTERVAL,
+            is_chosen_listed_unasked: false,
+            is_chosen_hidden: false,
+            other_devices: None,
             listed_devices: None,
         }
     }
@@ -696,6 +707,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.reopen(now);
             return;
         }
+        // New settings may be why it opens now.
+        if self.config != old_config {
+            self.start_lookup_over(now);
+        }
         if is_report_changed && !is_fading {
             self.report_running();
         }
@@ -706,6 +721,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
         self.failed_devices.clear();
         self.next_search = None;
         self.forget_lookup();
+        self.is_chosen_listed_unasked = false;
+        self.is_chosen_hidden = false;
         match &self.phase {
             Phase::Running { .. } => self.begin_fade_out(now),
             Phase::Opened(_) => self.close_device(),
@@ -717,6 +734,26 @@ impl<S: DeviceStream> DeviceConnection<S> {
     fn forget_lookup(&mut self) {
         self.next_lookup = None;
         self.lookup_delay = SEARCH_INTERVAL;
+    }
+
+    /// Looks the chosen device up, and tries it if nothing else plays, at the next poll.
+    fn start_lookup_over(&mut self, now: Instant) {
+        self.forget_lookup();
+        self.next_search = None;
+        let chosen = self.config.device.as_ref();
+        for failed in &mut self.failed_devices {
+            if chosen.is_some() && failed.identity.id.as_ref() == chosen {
+                failed.retry_at = failed.retry_at.min(now);
+            }
+        }
+    }
+
+    /// Waits longer before the chosen device is looked up again, once for each lookup.
+    fn delay_lookup(&mut self, now: Instant) {
+        if self.next_lookup.is_none_or(|time| time <= now) {
+            self.next_lookup = Some(now + self.lookup_delay);
+            self.lookup_delay = self.lookup_delay.saturating_mul(2).min(MAX_LOOKUP_DELAY);
+        }
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Instant> {
@@ -946,10 +983,14 @@ impl<S: DeviceStream> DeviceConnection<S> {
             }
         }
         self.next_search = None;
-        // A change to the devices, so the chosen one may be back.
-        self.forget_lookup();
+        let has_worked = self.has_responded();
         let unheard = self.shared_stream.lock().stream.as_ref().map(S::unheard);
         let unheard = unheard.unwrap_or_else(|| self.nothing_unheard());
+        // A device that worked is gone, so the chosen one may be back, or is it, and is opened at
+        // once.
+        if has_worked {
+            self.forget_lookup();
+        }
         self.close_device();
         if matches!(self.phase, Phase::Ended(_)) {
             self.ended_unheard = Some(unheard);
@@ -1024,7 +1065,11 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let delay = FIRST_RETRY_DELAY.saturating_mul(1 << failed.failure_count.min(8));
         failed.retry_at = now + delay.min(MAX_RETRY_DELAY);
         failed.failure_count = failed.failure_count.saturating_add(1);
-        failed
+        if self.config.device.is_some() && device.id == self.config.device {
+            self.delay_lookup(now);
+        }
+        // Found again, since the borrow of it ended.
+        self.find_or_add_failure(&device, now)
     }
 
     fn find_or_add_failure(&mut self, device: &DeviceIdentity, now: Instant) -> &mut FailedDevice {
@@ -1081,8 +1126,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             let index = same_named.count();
             devices.push((DeviceIdentity { id, name, index }, open_stream));
         }
-        self.note_lookup(&devices, is_looked_up, now);
-        self.note_listed(&devices);
+        let kept = self.note_lookup(&devices, is_looked_up, now);
+        self.note_listed(&devices, kept);
         if self.config.device.is_some() {
             // The chosen one before the others, which are out without a fallback.
             let chosen = self.config.device.as_ref();
@@ -1097,7 +1142,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .filter(|_| self.device().is_some());
         // While a device runs, an empty list only says that the system does not list any now.
         if !devices.is_empty() || current.is_none() {
+            let chosen = self.config.device.as_ref();
+            let is_chosen_hidden = self.is_chosen_hidden;
             self.failed_devices.retain(|failed| {
+                if is_chosen_hidden && failed.identity.id.as_ref() == chosen {
+                    return true;
+                }
                 let mut listed = devices.iter();
                 // Nor may the one that runs be listed.
                 current.is_some_and(|current| failed.identity.is_same(current))
@@ -1107,27 +1157,74 @@ impl<S: DeviceStream> DeviceConnection<S> {
         devices
     }
 
-    /// Waits longer for the next lookup if this one did not find the chosen device.
+    /// Says when to look the chosen device up again after a search, and returns it if it is to
+    /// stay in the list although this search did not ask for it.
     fn note_lookup(
         &mut self,
         devices: &[(DeviceIdentity, OpenDeviceFn<S>)],
         is_looked_up: bool,
         now: Instant,
-    ) {
-        let Some(chosen) = &self.config.device else {
-            return;
-        };
-        let mut found = devices.iter();
-        if found.any(|(device, _)| device.id.as_ref() == Some(chosen)) {
-            self.forget_lookup();
-        } else if is_looked_up {
-            self.next_lookup = Some(now + self.lookup_delay);
-            self.lookup_delay = self.lookup_delay.saturating_mul(2).min(MAX_LOOKUP_DELAY);
+    ) -> Option<ListedDevice> {
+        self.is_chosen_hidden = false;
+        let chosen = self.config.device.clone()?;
+        let is_chosen = |id: Option<&DeviceId>| id == Some(&chosen);
+        let is_found = devices
+            .iter()
+            .any(|(device, _)| is_chosen(device.id.as_ref()));
+
+        // A device that was plugged in or out may be the chosen one, or what kept it from opening.
+        let mut others: Vec<ListedDevice> = Vec::new();
+        for (device, _) in devices {
+            if !is_chosen(device.id.as_ref()) {
+                let DeviceIdentity { id, name, .. } = device.clone();
+                others.push(ListedDevice { id, name });
+            }
         }
+        let old_others = self.other_devices.as_deref();
+        if old_others.is_some_and(|old| !is_same_list(old, &others)) {
+            self.start_lookup_over(now);
+        }
+        self.other_devices = Some(others);
+
+        let failed = self
+            .failed_devices
+            .iter()
+            .find(|failed| is_chosen(failed.identity.id.as_ref()));
+        if is_looked_up {
+            // One that is not to be tried now is not looked for all the time either.
+            if !is_found || failed.is_some_and(|failed| !failed.can_interrupt) {
+                self.delay_lookup(now);
+            }
+            return None;
+        }
+        if self.device().is_some_and(|open| !open.is_fallback) {
+            return None;
+        }
+        // One that the search lists by itself is gone when the search does not.
+        let was_listed_unasked = std::mem::replace(&mut self.is_chosen_listed_unasked, is_found);
+        if is_found || was_listed_unasked {
+            return None;
+        }
+        let failed = failed?;
+        let DeviceIdentity { id, name, .. } = failed.identity.clone();
+        self.is_chosen_hidden = true;
+        // It cannot be tried before it is looked up.
+        if let Some(next_lookup) = self.next_lookup {
+            for failed in &mut self.failed_devices {
+                if failed.identity.id == id {
+                    failed.retry_at = failed.retry_at.max(next_lookup);
+                }
+            }
+        }
+        Some(ListedDevice { id, name })
     }
 
     /// Keeps the list of the devices, and says when it has changed.
-    fn note_listed(&mut self, devices: &[(DeviceIdentity, OpenDeviceFn<S>)]) {
+    fn note_listed(
+        &mut self,
+        devices: &[(DeviceIdentity, OpenDeviceFn<S>)],
+        kept: Option<ListedDevice>,
+    ) {
         let mut listed: Vec<ListedDevice> = Vec::new();
         for (device, _) in devices {
             // A search may give one twice, as the default one and in the list.
@@ -1145,16 +1242,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
             let (id, name) = (open.id.clone(), open.name.clone());
             listed.push(ListedDevice { id, name });
         }
-        // Systems list their devices in an order that can change from one time to the next.
-        let count = |list: &[ListedDevice], device: &ListedDevice| {
-            list.iter().filter(|one| *one == device).count()
-        };
-        let is_changed = self.listed_devices.as_ref().is_some_and(|old| {
-            old.len() != listed.len()
-                || old
-                    .iter()
-                    .any(|device| count(old, device) != count(&listed, device))
-        });
+        listed.extend(kept);
+        let old = self.listed_devices.as_deref();
+        let is_changed = old.is_some_and(|old| !is_same_list(old, &listed));
         self.listed_devices = Some(listed);
         let event = ConnectionEvent::DevicesChanged;
         if is_changed && !self.pending_events.contains(&event) {
@@ -1209,8 +1299,11 @@ impl<S: DeviceStream> DeviceConnection<S> {
     fn try_devices(&mut self, now: Instant) -> bool {
         let devices = self.list_devices(now);
         if devices.is_empty() {
-            let unheard = self.nothing_unheard();
-            self.report_loss(ConnectionError::NoDevice, unheard);
+            // The reason that the chosen one did not open for stands.
+            if !self.is_chosen_hidden {
+                let unheard = self.nothing_unheard();
+                self.report_loss(ConnectionError::NoDevice, unheard);
+            }
             return false;
         }
         let identities: Vec<DeviceIdentity> =
@@ -1324,6 +1417,18 @@ impl<S: DeviceStream> DeviceConnection<S> {
             Phase::Opened(_) | Phase::Running { .. } => Err(StopError::NotReturned),
         }
     }
+}
+
+/// Whether both lists have the same devices. Systems list them in an order that can change from one
+/// time to the next.
+fn is_same_list(one: &[ListedDevice], other: &[ListedDevice]) -> bool {
+    let count = |list: &[ListedDevice], device: &ListedDevice| {
+        list.iter().filter(|listed| *listed == device).count()
+    };
+    one.len() == other.len()
+        && one
+            .iter()
+            .all(|device| count(one, device) == count(other, device))
 }
 
 /// Waits until it is so, for a device that goes on, or for [`FADE_TIMEOUT`].
