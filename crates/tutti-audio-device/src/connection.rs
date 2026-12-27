@@ -47,8 +47,8 @@ const MAX_CHANNELS: u16 = 1024;
 /// The fields can be read and changed, and the functions of the same names make one in one
 /// expression. With the `serde` feature it can be saved; a field that is missing gets its default.
 ///
-/// Two are equal if they open a device in the same way: an empty list of channels is none, and a
-/// latency offset that is infinite or not a number is zero.
+/// Comparing two compares their fields, with an empty list of channels as none, and a latency
+/// offset that is infinite or not a number as zero.
 ///
 /// # Examples
 ///
@@ -89,10 +89,21 @@ pub struct ConnectionConfig {
 
 impl PartialEq for ConnectionConfig {
     fn eq(&self, other: &Self) -> bool {
-        self.device == other.device
-            && self.has_fallback == other.has_fallback
-            && self.is_same_stream(other)
+        // Each field is named, so that a new one cannot be forgotten here.
+        let Self {
+            device,
+            has_fallback,
+            buffer_size,
+            channels: _,
+            latency_offset: _,
+            is_sample_rate_exact,
+        } = self;
+        *device == other.device
+            && *has_fallback == other.has_fallback
+            && *buffer_size == other.buffer_size
+            && self.chosen_channels() == other.chosen_channels()
             && self.correction() == other.correction()
+            && *is_sample_rate_exact == other.is_sample_rate_exact
     }
 }
 
