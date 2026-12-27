@@ -45,8 +45,9 @@ const ALSA_DUPLICATES: [&str; 29] = [
     "vdownmix",
 ];
 
-/// The audio systems that are listed beside the default one, where they are built in. An app
-/// chooses one by choosing one of its devices.
+/// The audio systems that are listed beside the default one when all are asked for, where they are
+/// built in. Looking at them costs much, so nothing does it unasked. An app chooses one of them by
+/// choosing one of its devices.
 const OTHER_HOSTS: [&str; 2] = ["ASIO", "JACK"];
 
 /// PipeWire's names for whatever is the default.
@@ -59,9 +60,8 @@ impl Device {
     /// [`output`](Self::output). The default device is among them on some systems and not on
     /// others. Offer it as a choice of its own, which is [`default_output`](Self::default_output).
     ///
-    /// They are those of cpal's default audio system, and after them those of ASIO and JACK, with
-    /// the features `asio` and `jack`. JACK lists its devices only while its server runs, which
-    /// this does not start.
+    /// They are those of cpal's default audio system, the ones to take while the user has chosen
+    /// none. [`all_outputs`](Self::all_outputs) lists those of other systems too.
     ///
     /// This asks the system each time. It takes a few milliseconds, and can take much longer when a
     /// device does not answer, so do not call it on the thread that draws the user interface.
@@ -87,13 +87,54 @@ impl Device {
     /// }
     /// ```
     pub fn outputs() -> Result<Vec<Self>, DeviceError> {
-        list_hosts(|host| {
-            let devices = host.output_devices().map_err(to_device_error)?;
-            let found = devices.filter_map(FoundDevice::new);
-            Ok(menu_devices(
-                found.filter(|found| !found.is_program()).collect(),
-            ))
-        })
+        outputs_of(&cpal::default_host())
+    }
+
+    /// Lists the output devices of every audio system, for a menu that the user opens: those of
+    /// [`outputs`](Self::outputs), and after them those of ASIO and JACK, with the features `asio`
+    /// and `jack`.
+    ///
+    /// Call it only when the user asks to see them, for it disturbs other programs and devices:
+    ///
+    /// * ASIO has no list without loading. Each installed driver is loaded, started and unloaded,
+    ///   which can take seconds, can open windows of the driver, and can take a sound card from
+    ///   another program. While a device of ASIO is open, only that one of its devices is listed,
+    ///   since no other driver is loaded beside it.
+    /// * JACK and PipeWire's JACK get two new clients, which show in patch bays for a moment. JACK
+    ///   lists its devices only while its server runs, which this does not start.
+    ///
+    /// It needs no thread of its own: call it on the thread that polls the connection. The sound
+    /// goes on while it blocks, and what there is to do at the next poll is only done later.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the default audio system does not answer. Another one that does not
+    /// answer is left out.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_cpal::Device;
+    ///
+    /// fn main() -> Result<(), Box<dyn std::error::Error>> {
+    ///     for device in Device::all_outputs()? {
+    ///         println!("{device}: {:?}", device.id());
+    ///     }
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn all_outputs() -> Result<Vec<Self>, DeviceError> {
+        list_hosts(outputs_of)
+    }
+
+    /// Lists the input devices of every audio system, for a menu that the user opens. It costs
+    /// what [`all_outputs`](Self::all_outputs) does.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`all_outputs`](Self::all_outputs).
+    pub fn all_inputs() -> Result<Vec<Self>, DeviceError> {
+        list_hosts(inputs_of)
     }
 
     /// Lists the devices that record sound, to let the user choose one.
@@ -110,17 +151,16 @@ impl Device {
     ///
     /// Returns an error if the audio system does not answer.
     pub fn inputs() -> Result<Vec<Self>, DeviceError> {
-        list_hosts(|host| {
-            let devices = host.input_devices().map_err(to_device_error)?;
-            let found = devices.filter_map(FoundDevice::new);
-            let microphones = found.filter(|found| !found.is_output_monitor());
-            Ok(menu_devices(microphones.collect()))
-        })
+        inputs_of(&cpal::default_host())
     }
 
     /// Finds the output device with an id that was saved, or returns `None` if it is not there now.
     ///
-    /// It can take as long as [`outputs`](Self::outputs).
+    /// Only the audio system that the id names is asked. It can take as long as
+    /// [`outputs`](Self::outputs). For ASIO and JACK it stops at the first device with the id, but
+    /// costs what [`all_outputs`](Self::all_outputs) says: ASIO loads each driver before it, and
+    /// JACK makes its clients. A connection asks for a chosen device less and less often while it
+    /// is missing.
     ///
     /// # Examples
     ///
@@ -139,6 +179,9 @@ impl Device {
     #[must_use]
     pub fn output(id: &DeviceId) -> Option<Self> {
         let host = find_host(id)?;
+        if OTHER_HOSTS.contains(&host.id().name()) {
+            return find_first(id, host.output_devices().ok()?);
+        }
         let default = host.default_output_device();
         find_device(id, host.output_devices().ok()?.chain(default))
     }
@@ -149,9 +192,27 @@ impl Device {
     #[must_use]
     pub fn input(id: &DeviceId) -> Option<Self> {
         let host = find_host(id)?;
+        if OTHER_HOSTS.contains(&host.id().name()) {
+            return find_first(id, host.input_devices().ok()?);
+        }
         let default = host.default_input_device();
         find_device(id, host.input_devices().ok()?.chain(default))
     }
+}
+
+fn outputs_of(host: &cpal::Host) -> Result<Vec<Device>, DeviceError> {
+    let devices = host.output_devices().map_err(to_device_error)?;
+    let found = devices.filter_map(FoundDevice::new);
+    Ok(menu_devices(
+        found.filter(|found| !found.is_program()).collect(),
+    ))
+}
+
+fn inputs_of(host: &cpal::Host) -> Result<Vec<Device>, DeviceError> {
+    let devices = host.input_devices().map_err(to_device_error)?;
+    let found = devices.filter_map(FoundDevice::new);
+    let microphones = found.filter(|found| !found.is_output_monitor());
+    Ok(menu_devices(microphones.collect()))
 }
 
 /// Returns what `list` finds on the default audio system, and on those of [`OTHER_HOSTS`] that
@@ -245,6 +306,24 @@ impl<D> FoundDevice<D> {
         let converting = all.iter().find(|other| other.id.as_str() == name);
         converting.map(|other| &other.device)
     }
+}
+
+/// Finds a device as [`find_device`] does, and asks for no more devices once it has it.
+///
+/// For the systems that list no other name for a device, and pay for each one they list.
+fn find_first(id: &DeviceId, devices: impl Iterator<Item = cpal::Device>) -> Option<Device> {
+    let cpal_id = cpal::DeviceId::from_str(id.as_str()).ok()?;
+    let found = find_in_order(id, cpal_id.id(), devices.filter_map(FoundDevice::new))?;
+    Some(Device::with_conversion(found.device, None))
+}
+
+/// Takes devices from `found` up to the first with this id, or with this name of cpal's.
+fn find_in_order<D>(
+    id: &DeviceId,
+    name: &str,
+    mut found: impl Iterator<Item = FoundDevice<D>>,
+) -> Option<FoundDevice<D>> {
+    found.find(|found| found.id == *id || found.name == name)
 }
 
 /// Finds a device by its own id, or by the one that cpal has for it.
@@ -373,6 +452,19 @@ mod tests {
             assert_eq!(Device::output(&DeviceId::new(id)), None, "{id}");
             assert_eq!(Device::input(&DeviceId::new(id)), None, "{id}");
         }
+    }
+
+    #[test]
+    fn a_lookup_stops_at_the_first_match() {
+        let mut asked = 0;
+        let names = ["first", "chosen", "behind"];
+        let devices = names.iter().map(|name| {
+            asked += 1;
+            fake_device(asked, "ASIO", name)
+        });
+        let found = find_in_order(&DeviceId::new("asio:chosen"), "chosen", devices);
+        assert_eq!(found.map(|found| found.name), Some("chosen".to_owned()));
+        assert_eq!(asked, 2);
     }
 
     /// A device with its number in the list for a device.

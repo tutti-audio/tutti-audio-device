@@ -126,8 +126,9 @@
 //! * `serde`: saves a [`DeviceId`](tutti_audio_device::DeviceId) and a
 //!   [`ConnectionConfig`](tutti_audio_device::ConnectionConfig) with the settings of an app.
 //!
-//! [`Device::outputs`] and [`Device::inputs`] list the devices of ASIO and JACK beside those of
-//! the default audio system, so that a user can choose them.
+//! [`Device::outputs`] and [`Device::inputs`] list the devices of the default audio system.
+//! [`Device::all_outputs`] and [`Device::all_inputs`] list those of ASIO and JACK too, for a menu
+//! that the user opens.
 //!
 //! Each but `serde` turns on the cpal feature of the same name; cpal's documentation says what each
 //! needs to build.
