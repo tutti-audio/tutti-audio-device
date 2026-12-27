@@ -52,7 +52,10 @@ async fn a_page_without_a_click_waits_and_gives_the_renderer_back() {
     assert!(
         matches!(
             events[..],
-            [ConnectionEvent::Opened(_), ConnectionEvent::Running]
+            [
+                ConnectionEvent::Opened(_),
+                ConnectionEvent::WaitingForUser(_)
+            ]
         ),
         "{events:?}"
     );
