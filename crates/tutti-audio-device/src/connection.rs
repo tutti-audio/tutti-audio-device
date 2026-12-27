@@ -439,7 +439,7 @@ pub enum ConnectionEvent {
         ///
         /// It is empty, and at the frame the sound goes on from, if no device that played was
         /// lost. For an input it is always empty.
-        unheard: Range<Frame>,
+        unheard_frames: Range<Frame>,
     },
     /// The device runs, but something changed or went wrong. See [`Event::Notice`].
     Notice(DeviceError),
@@ -448,7 +448,7 @@ pub enum ConnectionEvent {
         /// Why it is over.
         error: ConnectionError,
         /// As for [`Lost`](Self::Lost), if a device that played was lost with it.
-        unheard: Range<Frame>,
+        unheard_frames: Range<Frame>,
     },
 }
 
@@ -649,7 +649,7 @@ pub(crate) struct DeviceConnection<S: DeviceStream> {
     reported_loss: Option<ConnectionError>,
     is_end_reported: bool,
     /// What a device that was lost did not play, if the connection ended with it.
-    unheard_at_end: Option<Range<Frame>>,
+    unheard_frames_at_end: Option<Range<Frame>>,
     /// When to look the chosen device up again, while it is missing or does not open. `None` is
     /// at the next search.
     next_lookup_at: Option<Instant>,
@@ -689,7 +689,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             failed_devices: Vec::new(),
             reported_loss: None,
             is_end_reported: false,
-            unheard_at_end: None,
+            unheard_frames_at_end: None,
             next_lookup_at: None,
             lookup_delay: SEARCH_INTERVAL,
             was_chosen_listed_without_lookup: false,
@@ -849,11 +849,14 @@ impl<S: DeviceStream> DeviceConnection<S> {
             // The next call returns `None`, so that a loop that ends there reads this first.
             self.is_end_reported = true;
             let error = (*error).into();
-            let unheard = self
-                .unheard_at_end
+            let unheard_frames = self
+                .unheard_frames_at_end
                 .take()
                 .unwrap_or_else(|| self.empty_unheard_range());
-            let event = ConnectionEvent::Ended { error, unheard };
+            let event = ConnectionEvent::Ended {
+                error,
+                unheard_frames,
+            };
             self.pending_events.push_back(event);
         }
         Some(now)
@@ -929,8 +932,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     self.record_failure(device, now);
                 }
                 self.close_device();
-                let unheard = self.empty_unheard_range();
-                self.report_loss(error.into(), unheard);
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(error.into(), unheard_frames);
                 // For the next one.
                 self.next_search_at = None;
             }
@@ -1058,13 +1061,13 @@ impl<S: DeviceStream> DeviceConnection<S> {
         }
         self.next_search_at = None;
         let has_worked = self.has_responded();
-        let unheard = self
+        let unheard_frames = self
             .shared_stream
             .lock()
             .stream
             .as_ref()
             .map(S::unheard_frames);
-        let unheard = unheard.unwrap_or_else(|| self.empty_unheard_range());
+        let unheard_frames = unheard_frames.unwrap_or_else(|| self.empty_unheard_range());
         // A device that worked is gone, so the chosen one may be back, or is it, and is opened at
         // once.
         if has_worked {
@@ -1072,9 +1075,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
         }
         self.close_device();
         if matches!(self.phase, DevicePhase::Ended(_)) {
-            self.unheard_at_end = Some(unheard);
+            self.unheard_frames_at_end = Some(unheard_frames);
         } else {
-            self.report_loss(error, unheard);
+            self.report_loss(error, unheard_frames);
         }
     }
 
@@ -1100,12 +1103,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
         }
     }
 
-    fn report_loss(&mut self, error: ConnectionError, unheard: Range<Frame>) {
+    fn report_loss(&mut self, error: ConnectionError, unheard_frames: Range<Frame>) {
         let is_ended = matches!(self.phase, DevicePhase::Ended(_));
         if !is_ended && self.reported_loss.as_ref() != Some(&error) {
             self.pending_events.push_back(ConnectionEvent::Lost {
                 error: error.clone(),
-                unheard,
+                unheard_frames,
             });
             self.reported_loss = Some(error);
         }
@@ -1398,8 +1401,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
         if devices.is_empty() {
             // The reason that the chosen one did not open for stands.
             if !self.is_chosen_assumed_present {
-                let unheard = self.empty_unheard_range();
-                self.report_loss(ConnectionError::NoDevice, unheard);
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(ConnectionError::NoDevice, unheard_frames);
             }
             return false;
         }
@@ -1434,8 +1437,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             // The reason of a better one that waits for its next try still stands.
             let is_best = best_skipped_position.is_none_or(|skipped| position < skipped);
             if is_best || self.reported_loss.is_none() {
-                let unheard = self.empty_unheard_range();
-                self.report_loss(error, unheard);
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(error, unheard_frames);
             }
         }
         false

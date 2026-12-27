@@ -265,7 +265,7 @@ impl TestDevice {
     ///
     /// A stream that was to play then starts with the next call of `play`, and one that plays goes
     /// on. A browser also asks for its first buffers before the click, which this device does not.
-    pub fn wait_for_user(&self, is_waiting: bool) {
+    pub fn set_waiting_for_user(&self, is_waiting: bool) {
         self.lock_state().is_waiting_for_user = is_waiting;
     }
 
@@ -313,13 +313,13 @@ impl TestDevice {
 
     /// Returns the configuration of the output that is open.
     #[must_use]
-    pub fn opened_output(&self) -> Option<StreamConfig> {
+    pub fn opened_output_config(&self) -> Option<StreamConfig> {
         self.lock_state().output_stream.map(|stream| stream.config)
     }
 
     /// Returns the configuration of the input that is open.
     #[must_use]
-    pub fn opened_input(&self) -> Option<StreamConfig> {
+    pub fn opened_input_config(&self) -> Option<StreamConfig> {
         self.lock_state().input_stream.map(|stream| stream.config)
     }
 

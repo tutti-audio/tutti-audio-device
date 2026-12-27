@@ -103,9 +103,9 @@ fn in_no_time<T>(mut test: impl FnMut() -> T) -> T {
 }
 
 /// The frames that the events say nobody heard.
-fn unheard(events: &[ConnectionEvent]) -> Range<Frame> {
+fn unheard_frames(events: &[ConnectionEvent]) -> Range<Frame> {
     let mut ranges = events.iter().filter_map(|event| match event {
-        ConnectionEvent::Lost { unheard, .. } => Some(unheard.clone()),
+        ConnectionEvent::Lost { unheard_frames, .. } => Some(unheard_frames.clone()),
         _ => None,
     });
     let range = ranges.next().expect("no loss");
@@ -161,7 +161,7 @@ fn what_was_on_its_way_to_a_lost_device_was_not_heard() {
     assert!(clock.heard() < Frame::new(20_000));
     // The last 100 ms of what was rendered were still on their way.
     let events = app.poll(Duration::ZERO);
-    assert_eq!(unheard(&events), frame_range(19_200, 24_000));
+    assert_eq!(unheard_frames(&events), frame_range(19_200, 24_000));
     // Without a device all that is rendered is over with.
     assert_eq!(clock.heard(), Frame::new(24_000));
     // The next device goes on from there, and the clock does not go back while it starts.
@@ -180,7 +180,7 @@ fn a_loss_that_is_noticed_late_loses_the_same() {
     a.unplug();
     a.advance(Duration::from_secs(1));
     let events = app.poll(Duration::from_secs(1));
-    assert_eq!(unheard(&events), frame_range(23_040, 24_000));
+    assert_eq!(unheard_frames(&events), frame_range(23_040, 24_000));
 }
 
 #[test]
@@ -202,7 +202,7 @@ fn a_device_that_stalls_loses_what_was_on_its_way() {
         )
     };
     assert!(events.iter().any(is_stall), "{events:?}");
-    assert_eq!(unheard(&events), frame_range(23_040, 24_000));
+    assert_eq!(unheard_frames(&events), frame_range(23_040, 24_000));
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn a_device_loses_nothing_that_it_did_not_play() {
     render(&b, 1);
     b.unplug();
     let events = app.poll(PERIOD);
-    assert_eq!(unheard(&events), frame_range(24_000, 24_480));
+    assert_eq!(unheard_frames(&events), frame_range(24_000, 24_480));
 }
 
 #[test]
@@ -541,9 +541,15 @@ fn no_clock_goes_back_whatever_happens() {
             }
             let time = Duration::from_millis(u64::from(random_below(2_500)));
             for event in app.poll(time) {
-                if let ConnectionEvent::Lost { unheard, .. } = event {
-                    assert!(unheard.start <= unheard.end, "{at}: {unheard:?}");
-                    assert!(unheard.end <= clock.rendered(), "{at}: {unheard:?}");
+                if let ConnectionEvent::Lost { unheard_frames, .. } = event {
+                    assert!(
+                        unheard_frames.start <= unheard_frames.end,
+                        "{at}: {unheard_frames:?}"
+                    );
+                    assert!(
+                        unheard_frames.end <= clock.rendered(),
+                        "{at}: {unheard_frames:?}"
+                    );
                 }
             }
             assert!(clock.rendered() >= rendered, "{at}");
