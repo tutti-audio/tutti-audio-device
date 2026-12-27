@@ -1963,3 +1963,120 @@ fn a_chosen_device_that_comes_but_does_not_open_backs_off_anew() {
     asked.dedup();
     assert_eq!(asked, [122, 124, 128, 136]);
 }
+
+/// A search as an app may write it: the device that was looked up, the default one and all of
+/// them. A lookup may give the saved one under another id, as cpal's and the stable one differ.
+#[test]
+fn a_lookup_that_lists_more_does_not_make_it_search_all_the_time() {
+    let (a, b, other_form) = (device("a"), device("b"), device("saved in another form"));
+    let mut parts = Graph::<f32>::builder().build().unwrap();
+    parts
+        .graph
+        .add_output(SPEAKERS, ChannelMap::STEREO)
+        .unwrap();
+    parts.graph.commit().unwrap();
+    let search_count = Arc::new(Mutex::new(0));
+    let lookup_count = Arc::new(Mutex::new(0));
+    let find_devices = {
+        let (a, b) = (a.clone(), b.clone());
+        let search_count = Arc::clone(&search_count);
+        let lookup_count = Arc::clone(&lookup_count);
+        move |wanted: Option<&DeviceId>| {
+            *search_count.lock() += 1;
+            // From the second lookup on, it gives one that no other search lists.
+            let looked_up = wanted.and_then(|_| {
+                let mut count = lookup_count.lock();
+                *count += 1;
+                (*count > 1).then(|| other_form.clone())
+            });
+            let default = [b.clone()];
+            let all = [a.clone(), b.clone()];
+            looked_up.into_iter().chain(default).chain(all)
+        }
+    };
+    let config = ConnectionConfig::new().device(DeviceId::new("saved"));
+    let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+    let mut connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
+    let start = Instant::now();
+    let mut now = start;
+    for _ in 0..10_000 {
+        let next = connection.poll(now).unwrap();
+        while connection.next_event().is_some() {}
+        if next > start + ms(100_000) {
+            break;
+        }
+        b.render(((next - now).as_secs_f64() * 48_000.0) as usize);
+        now = next;
+    }
+    // Every two seconds.
+    let search_count = *search_count.lock();
+    assert!((50..=55).contains(&search_count), "{search_count}");
+    // At 0, 2, 6, 14, 30 and 62 seconds: a lookup does not start the distances again.
+    assert_eq!(*lookup_count.lock(), 6);
+}
+
+#[test]
+fn a_device_that_comes_and_goes_is_new_once() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let (flickering, new) = (device("flickering"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    let mut asked = Vec::new();
+    for seconds in (2..=200).step_by(2) {
+        {
+            let mut others = lookups.others.lock();
+            others.truncate(1);
+            if seconds % 4 == 0 {
+                others.push(flickering.clone());
+            }
+        }
+        asked.extend(lookups.run_to(seconds, &[&other]));
+    }
+    // Once from the start again, when it first appeared.
+    assert!(asked.len() <= 11, "{asked:?}");
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(204, &[&other]).is_empty());
+}
+
+#[test]
+fn a_device_that_is_lost_before_it_asked_for_sound_does_not_hurry_the_lookup() {
+    let (chosen, mute) = (device("chosen"), device("mute"));
+    let mut lookups = Lookups::new(&chosen, &[&mute]);
+    // It never asks, so it is given up after two seconds, again and again.
+    let asked = lookups.run_to(60, &[]);
+    assert!(asked.len() <= 6, "{asked:?}");
+}
+
+#[test]
+fn a_device_seen_before_the_chosen_one_ran_is_new_again_after_its_loss() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(10, &[&chosen]);
+    // While it runs, one comes and goes.
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(14, &[&chosen]);
+    lookups.others.lock().truncate(1);
+    lookups.is_plugged_in.store(false, Relaxed);
+    chosen.unplug();
+    assert_eq!(lookups.run_to(130, &[&other]), [14, 16, 20, 28, 44, 76]);
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(134, &[&other]).is_empty());
+}
+
+#[test]
+fn a_device_seen_before_the_chosen_one_was_found_is_new_again_after_it() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(10, &[&other]);
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(20, &[&other]);
+    lookups.others.lock().truncate(1);
+    // It is there for the lookup at 30 seconds, does not open, and is gone again.
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(31, &[&other]);
+    lookups.is_plugged_in.store(false, Relaxed);
+    lookups.run_to(130, &[&other]);
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(134, &[&other]).is_empty());
+}

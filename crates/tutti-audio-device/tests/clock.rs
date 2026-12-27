@@ -356,7 +356,10 @@ fn a_stalled_device_takes_no_input_far_ahead() {
         .input_timing()
         .frame(Instant::now(), Samples::ZERO)
         .unwrap();
-    assert!(frame <= clock.earliest_frame(Samples::ZERO) + frames(PERIOD));
+    // The margin, and one callback: a key is delayed by its wait for the next callback too, and
+    // is that much further ahead if that wait turns out not to be needed.
+    let limit = clock.earliest_frame(Samples::ZERO) + frames(PERIOD) + Samples::new(CALLBACK);
+    assert!(frame <= limit, "{frame:?} past {limit:?}");
 }
 
 #[test]
@@ -585,4 +588,48 @@ fn a_late_callback_does_not_bring_two_keys_closer() {
     });
     let distance = second.saturating_samples_since(first).get();
     assert!((431..=433).contains(&distance), "{distance}");
+}
+
+/// Keys pressed at any time between two callbacks, that take 0 to 8 ms more or less to arrive: at
+/// random, but the same on each run.
+#[test]
+fn two_keys_keep_their_distance_when_lateness_is_uneven() {
+    let mut random = 1_u32;
+    let mut microseconds_below = |count: u32| {
+        // Numerical Recipes' generator. Its high bits are the better ones.
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        Duration::from_micros(u64::from((random >> 16) % count))
+    };
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(20));
+    let app = App::start(&[&a]);
+    render(&a, 50);
+    let clock = app.clock();
+    let mut timing = clock.input_timing();
+    // Returns how much later a key is played than it was pressed, with a constant left out.
+    let mut press = |phase: Duration, lateness: Duration| {
+        let started = timing.clone();
+        in_no_time(|| {
+            timing = started.clone();
+            // Twice, so that no key is pressed before the one before it.
+            render(&a, 2);
+            // As if `phase` had passed since that callback.
+            let at = Instant::now() + phase - lateness;
+            let frame = timing.frame(at, Samples::ZERO).unwrap();
+            let next = clock.earliest_frame(Samples::ZERO);
+            frame.saturating_samples_since(next).get() + frames(lateness).get()
+                - frames(phase).get()
+        })
+    };
+    // The longest delay that any of them needs.
+    let longest = press(Duration::ZERO, Duration::from_millis(8));
+    for key in 0..500 {
+        let phase = microseconds_below(10_000);
+        let lateness = microseconds_below(8_000);
+        let delay = press(phase, lateness);
+        // 1 ms.
+        assert!(
+            delay.abs_diff(longest) <= 48,
+            "key {key}: {delay}, {longest}"
+        );
+    }
 }

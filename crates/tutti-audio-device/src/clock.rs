@@ -206,15 +206,16 @@ impl fmt::Debug for OutputClock {
 /// What came in is played a little later than it came, soon and at even distances. The delay it
 /// needs is the time it takes to arrive and then to reach a callback that can still play it. The
 /// delay grows to the longest that was needed, up to one callback of the device (or 10 ms, if that
-/// is more) beyond the least there can be. Two keys are then played as far apart as they were
-/// pressed if the second needs no longer delay than any before it, and not less than the longest by
-/// more than that margin. A callback that comes late uses up some of the margin.
+/// is more) beyond the least there can be: that is the margin. Two keys are played as far apart as
+/// they were pressed if the second needs no longer delay than any before it, and not less than the
+/// longest by more than the margin and one callback. A callback that comes late uses up some of
+/// that.
 ///
 /// One that needs a longer delay than all before it is played that much further from them. One that
 /// needs a longer delay than the limit was stuck, and does not delay what comes after it. While the
-/// device stalls, nothing is put further ahead than the margin. The delay starts again with each
-/// device that is opened, and if the latency becomes so much shorter that the delay is past the
-/// limit.
+/// device stalls, nothing is put further ahead than the margin and one callback. The delay starts
+/// again with each device that is opened, and if the latency becomes so much shorter that the delay
+/// is past the limit.
 ///
 /// One `InputTiming` is for one stream of input, such as one keyboard, or all that goes into one
 /// queue. The frames it returns never go back, so they can be pushed into a queue that wants them
@@ -277,7 +278,10 @@ impl InputTiming {
                 if needed <= max_delay {
                     self.delay = needed.max(self.delay);
                 }
-                (heard_then + self.delay).clamp(earliest, earliest + max_age)
+                // The delay covers the wait for the next callback too, so one that waits less
+                // for it is a callback further ahead at most.
+                let latest = earliest + max_age + status.max_callback;
+                (heard_then + self.delay).clamp(earliest, latest)
             }
             // Nothing is heard yet.
             None => earliest,

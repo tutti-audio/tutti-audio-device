@@ -596,8 +596,9 @@ pub(crate) struct DeviceConnection<S: DeviceStream> {
     /// Whether the chosen device is there, as far as is known, but the last search did not ask for
     /// it.
     is_chosen_hidden: bool,
-    /// What the last search found beside the chosen device, in no order.
-    other_devices: Option<Vec<ListedDevice>>,
+    /// The devices beside the chosen one that searches without a lookup have found since the
+    /// chosen one was last found or lost. `None` before the first of them.
+    seen_devices: Option<Vec<ListedDevice>>,
     /// What the last search found, or `None` before the first one.
     listed_devices: Option<Vec<ListedDevice>>,
 }
@@ -629,7 +630,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             lookup_delay: SEARCH_INTERVAL,
             is_chosen_listed_unasked: false,
             is_chosen_hidden: false,
-            other_devices: None,
+            seen_devices: None,
             listed_devices: None,
         }
     }
@@ -725,6 +726,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         self.forget_lookup();
         self.is_chosen_listed_unasked = false;
         self.is_chosen_hidden = false;
+        self.seen_devices = None;
         match &self.phase {
             Phase::Running { .. } => self.begin_fade_out(now),
             Phase::Opened(_) => self.close_device(),
@@ -975,6 +977,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let Some(device) = self.current_device.clone() else {
             return;
         };
+        if self.config.device.is_some() && device.id == self.config.device {
+            self.seen_devices = None;
+        }
         if self.has_responded() {
             self.record_loss(device, now);
         } else {
@@ -1174,19 +1179,27 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .iter()
             .any(|(device, _)| is_chosen(device.id.as_ref()));
 
-        // A device that was plugged in or out may be the chosen one, or what kept it from opening.
-        let mut others: Vec<ListedDevice> = Vec::new();
-        for (device, _) in devices {
-            if !is_chosen(device.id.as_ref()) {
-                let DeviceIdentity { id, name, .. } = device.clone();
-                others.push(ListedDevice { id, name });
+        // A device that is plugged in may be the chosen one, or come with it. Only searches without
+        // a lookup are compared, as a lookup may list what they do not.
+        if !is_looked_up {
+            let others = devices
+                .iter()
+                .filter(|(device, _)| !is_chosen(device.id.as_ref()))
+                .map(|(device, _)| {
+                    let DeviceIdentity { id, name, .. } = device.clone();
+                    ListedDevice { id, name }
+                });
+            if let Some(seen) = &mut self.seen_devices {
+                // One that only comes and goes, as a program that records, is new once.
+                let new: Vec<_> = others.filter(|device| !seen.contains(device)).collect();
+                if !new.is_empty() {
+                    seen.extend(new);
+                    self.start_lookup_over(now);
+                }
+            } else {
+                self.seen_devices = Some(others.collect());
             }
         }
-        let old_others = self.other_devices.as_deref();
-        if old_others.is_some_and(|old| !is_same_list(old, &others)) {
-            self.start_lookup_over(now);
-        }
-        self.other_devices = Some(others);
 
         let is_known_to_fail = self
             .failed_devices
@@ -1195,6 +1208,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         // One that was not there is there, and is tried as a new one.
         if is_looked_up && is_found && !is_known_to_fail {
             self.forget_lookup();
+            self.seen_devices = None;
         }
         let failed = self
             .failed_devices

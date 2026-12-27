@@ -98,14 +98,15 @@ impl Device {
     ///
     /// * ASIO has no list without loading. Each installed driver is loaded, started and unloaded,
     ///   which can take seconds, can open windows of the driver, and can take a sound card from
-    ///   another program. While a device of ASIO is open, only that one of its devices is listed,
-    ///   since no other driver is loaded beside it.
+    ///   another program. While a device of ASIO is open, no other driver can be loaded beside
+    ///   it, and the list of ASIO ends at the first one: it holds the open device if its driver
+    ///   comes first, and no device of ASIO if not.
     /// * JACK and PipeWire's JACK get two new clients, which show in patch bays for a moment. JACK
     ///   lists its devices only while its server runs, which this does not start.
     ///
-    /// It can take seconds, so call it on a thread of its own and hand the list over. An ASIO
-    /// device that a connection opens at that moment may fail to open, since only one driver is
-    /// loaded at a time.
+    /// It can take seconds, so call it on a thread of its own and hand the list over. Do not call
+    /// it while a connection may be opening a device of ASIO: the device may then fail to open,
+    /// or the list may take its driver away from it.
     ///
     /// # Errors
     ///
@@ -163,6 +164,9 @@ impl Device {
     /// JACK makes its clients. A connection asks for a chosen device less and less often while it
     /// is missing or does not open, up to once a minute. An id of ASIO that names no driver here,
     /// such as one saved on another computer, makes every installed driver load each time.
+    ///
+    /// While a device of ASIO is open, one of another driver is not found, and one of the same
+    /// driver, such as its input beside its output, only if no other driver comes before it.
     ///
     /// # Examples
     ///
