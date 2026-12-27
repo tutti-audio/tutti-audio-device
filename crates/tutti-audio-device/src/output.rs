@@ -245,7 +245,7 @@ impl<F: Float> Output<F> {
         let (status_writer, status_reader) =
             status::status_channel(graph_rate, renderer.frames_rendered(), expected_frames);
         let is_faded_in = renderer.frames_rendered() > 0;
-        let (fade_control, fader) = fade::fade_channel(graph_rate.get(), is_faded_in);
+        let (fade_control, fader) = fade::new_fade_pair(graph_rate.get(), is_faded_in);
         let render_state = RenderState {
             renderer,
             connections,
@@ -521,7 +521,7 @@ impl<F: Float> Output<F> {
     }
 
     /// Asks for the sound that the system holds back, and leaves a fade as it is.
-    pub(crate) fn ask_again(&self) -> Result<(), DeviceError> {
+    pub(crate) fn ask_to_play_again(&self) -> Result<(), DeviceError> {
         self.stream.play()
     }
 
@@ -606,7 +606,7 @@ impl<F: Float> RenderState<F> {
             None => (device_frames, device_frames, Duration::ZERO),
         };
         // While the sound fades out, only the frames before its end are rendered.
-        let (frames, callback_fade) = fader.advance(asked_frames, |frame| {
+        let (frames, callback_fade) = fader.plan_callback(asked_frames, |frame| {
             let into_callback = Duration::from_secs_f64(frame as f64 / *graph_rate);
             let start = time.heard_at.max(time.called_at);
             start.saturating_add(delay).saturating_add(into_callback)
@@ -646,9 +646,9 @@ impl<F: Float> RenderState<F> {
             };
             let mut rendered_frames = 0;
             for data in data.chunks_mut(MAX_DEVICE_FRAMES * width) {
-                resampler.process(data.len() / width, |wanted_frames, channels| {
+                resampler.process(data.len() / width, |requested_frames, channels| {
                     // After the end the filter gets silence, until the last of the sound is through.
-                    let count = wanted_frames.min(frames - rendered_frames);
+                    let count = requested_frames.min(frames - rendered_frames);
                     let start = rendered_frames;
                     renderer.render(Samples::new(count), |offset, key, planes| {
                         let offset_in_callback = start + offset.get();

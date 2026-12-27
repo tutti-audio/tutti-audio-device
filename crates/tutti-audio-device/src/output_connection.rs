@@ -370,8 +370,8 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::is_waiting_for_user(self)
     }
 
-    fn ask_again(&self) -> Result<(), DeviceError> {
-        Self::ask_again(self)
+    fn ask_to_play_again(&self) -> Result<(), DeviceError> {
+        Self::ask_to_play_again(self)
     }
 
     fn fade_out(&self) {
@@ -386,7 +386,7 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::set_latency_offset(self, offset);
     }
 
-    fn unheard(&self) -> Range<Frame> {
+    fn unheard_frames(&self) -> Range<Frame> {
         self.status().on_its_way()
     }
 

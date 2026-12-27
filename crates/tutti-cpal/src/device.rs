@@ -293,9 +293,10 @@ fn choose_config(
     sample_rate: Option<SampleRate>,
     configs: impl FnOnce() -> Result<Vec<SupportedStreamConfigRange>, DeviceError>,
 ) -> Result<StreamConfig, DeviceError> {
-    let is_wanted = |hertz: u32| sample_rate.is_none_or(|rate| f64::from(hertz) == rate.get());
+    let is_requested_rate =
+        |hertz: u32| sample_rate.is_none_or(|rate| f64::from(hertz) == rate.get());
     let is_supported = |format| format::from_cpal(format).is_some();
-    if is_wanted(default.sample_rate()) && is_supported(default.sample_format()) {
+    if is_requested_rate(default.sample_rate()) && is_supported(default.sample_format()) {
         return stream_config(host, &default);
     }
     let is_default = |range: &SupportedStreamConfigRange| {
@@ -311,7 +312,7 @@ fn choose_config(
     });
     // A rate that is not a whole number is none of a device, and becomes another one here.
     let whole = sample_rate.map(|rate| rate.get() as u32);
-    let whole = whole.filter(|&hertz| is_wanted(hertz));
+    let whole = whole.filter(|&hertz| is_requested_rate(hertz));
     let at_rate = whole.and_then(|hertz| {
         // Converting the rate loses less than leaving out a channel.
         let has_all =

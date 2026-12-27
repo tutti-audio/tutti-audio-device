@@ -69,7 +69,7 @@ fn it_refuses_channels_that_it_does_not_have() {
 fn it_has_the_rates_it_was_given() {
     let rates = [SampleRate::HZ_44100, SampleRate::HZ_96000];
     let device = TestDevice::new("Speakers").with_sample_rates(rates);
-    let rate = |wanted| device.output_config(wanted).unwrap().sample_rate;
+    let rate = |requested_rate| device.output_config(requested_rate).unwrap().sample_rate;
     assert_eq!(rate(None), rates[0]);
     assert_eq!(rate(Some(rates[1])), rates[1]);
     assert_eq!(rate(Some(SampleRate::HZ_48000)), rates[0]);

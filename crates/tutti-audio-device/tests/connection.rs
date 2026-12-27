@@ -1622,9 +1622,9 @@ impl Lookups {
             let chosen = chosen.clone();
             let is_plugged_in = Arc::clone(&is_plugged_in);
             let (asked_at, seconds) = (Arc::clone(&asked_at), Arc::clone(&seconds));
-            move |wanted: Option<&DeviceId>| {
+            move |looked_up_id: Option<&DeviceId>| {
                 let mut devices = others.lock().clone();
-                if wanted == Some(&chosen.id()) {
+                if looked_up_id == Some(&chosen.id()) {
                     asked_at.lock().push(*seconds.lock());
                     if is_plugged_in.load(Relaxed) {
                         devices.push(chosen.clone());
@@ -1981,10 +1981,10 @@ fn a_lookup_that_lists_more_does_not_make_it_search_all_the_time() {
         let (a, b) = (a.clone(), b.clone());
         let search_count = Arc::clone(&search_count);
         let lookup_count = Arc::clone(&lookup_count);
-        move |wanted: Option<&DeviceId>| {
+        move |looked_up_id: Option<&DeviceId>| {
             *search_count.lock() += 1;
             // From the second lookup on, it gives one that no other search lists.
-            let looked_up = wanted.and_then(|_| {
+            let looked_up = looked_up_id.and_then(|_| {
                 let mut count = lookup_count.lock();
                 *count += 1;
                 (*count > 1).then(|| other_form.clone())
