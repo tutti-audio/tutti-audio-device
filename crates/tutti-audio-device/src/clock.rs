@@ -357,7 +357,8 @@ impl OutputTiming {
         let heard = status.heard_at(frame)?;
         let predicted = self.anchor.and_then(|(anchor, at)| {
             let frames = frame.get().abs_diff(anchor.get()) as f64;
-            let distance = Duration::try_from_secs_f64(frames / status.sample_rate()?.get()).ok()?;
+            let distance =
+                Duration::try_from_secs_f64(frames / status.sample_rate()?.get()).ok()?;
             if frame >= anchor {
                 at.checked_add(distance)
             } else {

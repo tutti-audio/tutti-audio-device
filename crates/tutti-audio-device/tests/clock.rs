@@ -1,5 +1,7 @@
 //! The frames and times that a connection's clock gives, on test devices.
 
+use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::ChannelMap;
 use tutti_audio_device::tutti_graph::{
@@ -11,8 +13,6 @@ use tutti_audio_device::{
     TestDevice,
 };
 use tutti_rt_lock::Mutex;
-use std::sync::Arc;
-use std::thread;
 
 const SPEAKERS: NodeKey = NodeKey::new(1);
 const MICROPHONE: NodeKey = NodeKey::new(2);
@@ -32,7 +32,10 @@ impl App {
     /// An app that plays on the first of `devices`.
     fn start(devices: &[&TestDevice]) -> Self {
         let mut parts = Graph::<f32>::builder().build().unwrap();
-        parts.graph.add_output(SPEAKERS, ChannelMap::STEREO).unwrap();
+        parts
+            .graph
+            .add_output(SPEAKERS, ChannelMap::STEREO)
+            .unwrap();
         parts.graph.commit().unwrap();
         let devices: Vec<_> = devices.iter().copied().cloned().collect();
         let devices = Arc::new(Mutex::new(devices));
@@ -131,7 +134,10 @@ fn what_was_on_its_way_to_a_lost_device_was_not_heard() {
     assert!(matches!(event, Some(ConnectionEvent::Lost(_))), "{event:?}");
     let unheard = clock.unheard().unwrap();
     assert_eq!(unheard.end, Frame::new(24_000));
-    assert!(unheard.start >= heard && unheard.start < Frame::new(20_000), "{unheard:?}");
+    assert!(
+        unheard.start >= heard && unheard.start < Frame::new(20_000),
+        "{unheard:?}"
+    );
     // Without a device all that is rendered is over with.
     assert_eq!(clock.heard(), Frame::new(24_000));
     // The next device goes on from there, and the clock does not go back while it starts.
@@ -258,7 +264,11 @@ fn output_times_keep_the_distance_of_their_frames() {
     // What is sent together goes by one reading of the device.
     thread::sleep(Duration::from_millis(5));
     let third = timing.instant(Frame::new(24_480)).unwrap();
-    assert!(third - second > Duration::from_millis(40), "{:?}", third - second);
+    assert!(
+        third - second > Duration::from_millis(40),
+        "{:?}",
+        third - second
+    );
 }
 
 #[test]
@@ -303,8 +313,7 @@ fn a_recording_is_behind_what_was_heard_by_both_latencies() {
         .with_channels(ChannelMap::MONO)
         .with_latency(Duration::from_millis(20));
     let max_block = Samples::new(CALLBACK);
-    let parts =
-        ConnectionConfig::new().input_inlet::<f32>(max_block, SampleRate::HZ_48000);
+    let parts = ConnectionConfig::new().input_inlet::<f32>(max_block, SampleRate::HZ_48000);
     let mut graph = Graph::<f32>::builder().build().unwrap();
     let added = graph.graph.add(MICROPHONE, parts.inlet).unwrap();
     let [heard] = added.audio_outputs().indices().unwrap();

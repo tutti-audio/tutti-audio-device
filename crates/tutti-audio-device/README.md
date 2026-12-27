@@ -10,7 +10,9 @@ into a graph. An audio graph is a set of sound generators and effects wired toge
 * Play a graph, also on a device with another sample rate.
 * Feed a microphone or line input into the graph.
 * Keep playing when a device is unplugged, and go to a better one when it is plugged in.
-* Measure the delay and the glitches, and line up what is on screen with what is heard.
+* Let the user choose a device, and save the choice.
+* Measure the delay and the glitches, and line up what is on screen, what is played on a keyboard
+  and what is recorded with what is heard.
 * Run without a sound card, and test without one.
 * Support a new kind of device by implementing two small traits.
 
@@ -35,6 +37,7 @@ fn play<D: OutputDevice + 'static>(
     speakers: GraphOutput,
     devices: impl FnMut(Option<&DeviceId>) -> Vec<D> + Send + 'static,
 ) {
+    // The default: the first that opens. `ConnectionConfig::device` chooses one.
     let config = ConnectionConfig::new();
     let mut connection = OutputConnection::new(renderer, [speakers], config, devices);
     while let Some(next) = connection.poll(Instant::now()) {
@@ -48,6 +51,8 @@ fn play<D: OutputDevice + 'static>(
 
 ## More
 
+* The examples run without a sound card: `cargo run --example choice --features test-device`
+  chooses devices, and `--example timing` places a key on the graph.
 * `cargo doc --open` shows the documentation of every type. The page of `OutputDevice` has a whole
   device of one's own.
 * Needs Rust 1.100 or newer.

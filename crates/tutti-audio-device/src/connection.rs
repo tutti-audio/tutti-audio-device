@@ -198,7 +198,9 @@ fn deserialize_offset<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Seconds, D::Error> {
     let offset = <Seconds as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(ConnectionConfig::new().latency_offset(offset).latency_offset)
+    Ok(ConnectionConfig::new()
+        .latency_offset(offset)
+        .latency_offset)
 }
 
 /// Why a connection has no device.
@@ -472,8 +474,7 @@ pub(crate) struct FoundDevice<S: DeviceStream> {
 
 /// The devices there are now, the best first.
 /// It gets the id of the chosen device, to look it up if it is not listed.
-pub(crate) type FindDevicesFn<S> =
-    Box<dyn FnMut(Option<&DeviceId>) -> Vec<FoundDevice<S>> + Send>;
+pub(crate) type FindDevicesFn<S> = Box<dyn FnMut(Option<&DeviceId>) -> Vec<FoundDevice<S>> + Send>;
 
 /// The stream that is open, which clocks read too.
 pub(crate) struct SharedStream<S> {
@@ -568,9 +569,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     pub(crate) const fn device(&self) -> Option<&OpenDevice> {
         match &self.phase {
-            Phase::Opened(device) | Phase::Running { device, .. } => {
-                Some(device)
-            }
+            Phase::Opened(device) | Phase::Running { device, .. } => Some(device),
             Phase::Closed(_) | Phase::Ended(_) => None,
         }
     }
@@ -637,10 +636,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Instant> {
-        if matches!(
-            self.phase,
-            Phase::Opened(_) | Phase::Running { .. }
-        ) {
+        if matches!(self.phase, Phase::Opened(_) | Phase::Running { .. }) {
             if let Some(error) = self.check_for_loss(now) {
                 self.handle_loss(error, now);
             } else if let Some(next) = self.advance_stream(now) {
@@ -1021,7 +1017,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 listed.push(ListedDevice { id, name });
             }
         }
-        let is_changed = self.listed_devices.as_ref().is_some_and(|old| *old != listed);
+        let is_changed = self
+            .listed_devices
+            .as_ref()
+            .is_some_and(|old| *old != listed);
         self.listed_devices = Some(listed);
         let event = ConnectionEvent::DevicesChanged;
         if is_changed && !self.pending_events.contains(&event) {
@@ -1169,10 +1168,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     fn take_phase(&mut self) -> Phase<S::GraphEnd> {
-        std::mem::replace(
-            &mut self.phase,
-            Phase::Ended(StopError::NotReturned),
-        )
+        std::mem::replace(&mut self.phase, Phase::Ended(StopError::NotReturned))
     }
 
     /// Fades the sound out, closes the device and returns what it played or recorded with.
@@ -1189,9 +1185,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         match self.take_phase() {
             Phase::Closed(graph_end) => Ok(graph_end),
             Phase::Ended(error) => Err(error),
-            Phase::Opened(_) | Phase::Running { .. } => {
-                Err(StopError::NotReturned)
-            }
+            Phase::Opened(_) | Phase::Running { .. } => Err(StopError::NotReturned),
         }
     }
 }

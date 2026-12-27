@@ -28,7 +28,10 @@ struct App {
 impl App {
     fn new(devices: &[&TestDevice], config: ConnectionConfig) -> Self {
         let mut parts = Graph::<f32>::builder().build().unwrap();
-        parts.graph.add_output(SPEAKERS, ChannelMap::STEREO).unwrap();
+        parts
+            .graph
+            .add_output(SPEAKERS, ChannelMap::STEREO)
+            .unwrap();
         parts.graph.commit().unwrap();
         let devices: Vec<_> = devices.iter().copied().cloned().collect();
         let devices = Arc::new(Mutex::new(devices));
@@ -233,7 +236,10 @@ fn a_configuration_is_saved_and_read_back() {
         .latency_offset(Seconds::new(0.01))
         .exact_sample_rate();
     let saved = serde_json::to_string(&config).unwrap();
-    assert_eq!(serde_json::from_str::<ConnectionConfig>(&saved).unwrap(), config);
+    assert_eq!(
+        serde_json::from_str::<ConnectionConfig>(&saved).unwrap(),
+        config
+    );
     // What an older version did not save is as by default.
     let read: ConnectionConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(read, ConnectionConfig::new());

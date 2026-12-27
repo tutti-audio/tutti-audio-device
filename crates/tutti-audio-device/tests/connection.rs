@@ -14,10 +14,10 @@ use tutti_audio_device::tutti_graph::{
 use tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
-    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, DeviceErrorKind, DeviceId,
-    ConnectionState, GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock,
-    OutputConnection,
-    OutputDevice, Reporter, StopError, Stream, StreamConfig, TestDevice,
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, DeviceError,
+    DeviceErrorKind, DeviceId, GraphOutput, InputClock, InputConnection, OutputCallback,
+    OutputClock, OutputConnection, OutputDevice, Reporter, StopError, Stream, StreamConfig,
+    TestDevice,
 };
 use tutti_rt_lock::Mutex;
 
@@ -583,7 +583,10 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
     a.wait_for_user(false);
     assert_eq!(app.run(ms(100), &[]), ["running"]);
     assert!(!app.connection.is_waiting_for_user());
-    assert!(matches!(app.connection.state(), ConnectionState::Running(_)));
+    assert!(matches!(
+        app.connection.state(),
+        ConnectionState::Running(_)
+    ));
     assert!(a.render(4).is_some());
 
     // From here on it can stall. It is opened once more, since it has worked.

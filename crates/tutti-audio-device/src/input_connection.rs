@@ -22,8 +22,8 @@ use web_time::Instant;
 /// while there is none.
 ///
 /// It works as an [`OutputConnection`](crate::OutputConnection) does: a function gives the devices,
-/// the best first, and the same rules say which one records. A device at another sample rate than
-/// the inlet's is converted.
+/// the best first, and the same rules say which one records, the chosen one among them. A device at
+/// another sample rate than the inlet's is converted.
 ///
 /// Without [`ConnectionConfig::channels`] the inlet gets the first channels of the device. A device
 /// with only one is recorded on all channels of the inlet, and one with fewer than the inlet has
@@ -60,7 +60,8 @@ pub struct InputConnection<F: Float> {
 impl<F: Float + rubato::Sample> InputConnection<F> {
     /// Creates a connection that opens its first device at the first [`poll`](Self::poll).
     ///
-    /// `find_devices` is called on the thread that polls, which it may block. It must not panic.
+    /// `find_devices` is called on the thread that polls, which it may block. A search that panics
+    /// finds no device.
     #[must_use]
     pub fn new<D, I>(
         writer: InletWriter<F>,

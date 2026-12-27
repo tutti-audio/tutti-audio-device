@@ -42,8 +42,9 @@ impl GraphOutput {
 /// Three things decide what it does:
 ///
 /// * A function gives the devices there are now, the best first. The first one that opens plays.
-///   List all of them that may be used, also those behind the best.
-/// * A [`ConnectionConfig`] says how to open them.
+///   List all of them that may be used, also those behind the best. It gets the id of the chosen
+///   device, to add one that it would not list by itself.
+/// * A [`ConnectionConfig`] says which device is chosen, and how to open them.
 /// * The [`GraphOutput`]s say what to play, the best first. The first one plays whose channels the
 ///   device has. A graph can have a surround output and a stereo one that way.
 ///
@@ -81,6 +82,8 @@ impl GraphOutput {
 /// # Which device plays
 ///
 /// The function is called every two seconds, and when a device is lost or is to be tried again.
+/// The [chosen](ConnectionConfig::device) device goes before the others, and
+/// [without a fallback](ConnectionConfig::without_fallback) the others are left out.
 ///
 /// * If a device does not open, for example because another program uses it, the next one plays. It
 ///   is not tried again while that one plays, since each try interrupts the sound, but when it was
@@ -108,7 +111,8 @@ pub struct OutputConnection<F: Float> {
 impl<F: Float + rubato::Sample> OutputConnection<F> {
     /// Creates a connection that opens its first device at the first [`poll`](Self::poll).
     ///
-    /// `find_devices` is called on the thread that polls, which it may block. It must not panic.
+    /// `find_devices` is called on the thread that polls, which it may block. A search that panics
+    /// finds no device.
     #[must_use]
     pub fn new<D, I>(
         renderer: Renderer<F>,
@@ -224,15 +228,17 @@ impl<F: Float> OutputConnection<F> {
 
     /// Changes the configuration, and opens the device again with it if it has to.
     ///
-    /// Another [delay offset](ConnectionConfig::latency_offset) holds at once. For anything else it
-    /// does what [`reopen`](Self::reopen) does.
+    /// Another [delay offset](ConnectionConfig::latency_offset) holds at once. Another chosen
+    /// device, buffer size, channels or rule for the sample rate do what
+    /// [`reopen`](Self::reopen) does. So does another
+    /// [fallback](ConnectionConfig::without_fallback) rule, unless the chosen device is open.
     pub fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
         self.connection.set_config(config, now);
     }
 
     /// Opens the best device again, also if it is the one that plays or one that did not open.
     ///
-    /// Call it when the user asks for it, or chose another device: the function that finds the
+    /// Call it when the user asks for it: the function that finds the
     /// devices is then asked at once. The sound fades out from `now` on, and the calls of
     /// [`poll`](Self::poll) that come next do the rest. A device that was opened and does not play
     /// yet is closed in this call.

@@ -119,11 +119,15 @@
 //!   where cpal starts that thread.
 //! * `realtime-dbus`: asks for it on Linux through D-Bus, which needs the libdbus headers.
 //! * `asio`: the ASIO audio system on Windows.
-//! * `jack`: the JACK audio server.
+//! * `jack`: the JACK audio server, which is used while it runs and not started.
 //! * `pipewire`: the PipeWire audio server.
 //! * `pulseaudio`: the PulseAudio sound server.
 //! * `wasm-bindgen`: WebAudio, for web browsers.
-//! * `serde`: saves a [`DeviceId`](tutti_audio_device::DeviceId) with the settings of an app.
+//! * `serde`: saves a [`DeviceId`](tutti_audio_device::DeviceId) and a
+//!   [`ConnectionConfig`](tutti_audio_device::ConnectionConfig) with the settings of an app.
+//!
+//! [`Device::outputs`] and [`Device::inputs`] list the devices of ASIO and JACK beside those of
+//! the default audio system, so that a user can choose them.
 //!
 //! Each but `serde` turns on the cpal feature of the same name; cpal's documentation says what each
 //! needs to build.
