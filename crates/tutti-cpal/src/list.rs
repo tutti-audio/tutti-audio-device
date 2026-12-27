@@ -161,7 +161,8 @@ impl Device {
     /// [`outputs`](Self::outputs). For ASIO and JACK it stops at the first device with the id, but
     /// costs what [`all_outputs`](Self::all_outputs) says: ASIO loads each driver before it, and
     /// JACK makes its clients. A connection asks for a chosen device less and less often while it
-    /// is missing or does not open.
+    /// is missing or does not open, up to once a minute. An id of ASIO that names no driver here,
+    /// such as one saved on another computer, makes every installed driver load each time.
     ///
     /// # Examples
     ///

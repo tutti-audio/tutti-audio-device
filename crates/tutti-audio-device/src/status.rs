@@ -169,6 +169,18 @@ impl OutputStatus {
         Frame::new(start.min(end))..self.rendered
     }
 
+    /// How far `frame` is ahead of what was heard as the newest timed callback came. It does not
+    /// ask what time it is, so it does not change from one callback to the next of one size.
+    pub(crate) fn ahead_of_heard_at_callback(&self, frame: Frame) -> Samples {
+        let Some(newest) = self.heard_frame else {
+            return Samples::ZERO;
+        };
+        let latency = self.latency.unwrap_or_default().as_secs_f64();
+        let latency = (latency * newest.rate.get()).round() as u64;
+        let ahead = frame.get().saturating_sub(newest.frame);
+        Samples::new(usize::try_from(ahead.saturating_add(latency)).unwrap_or(usize::MAX))
+    }
+
     /// The graph's sample rate, once a callback has said when its frames are heard.
     pub(crate) fn sample_rate(&self) -> Option<SampleRate> {
         Some(self.heard_frame?.rate)

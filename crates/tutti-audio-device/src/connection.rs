@@ -366,8 +366,12 @@ pub enum ConnectionEvent {
         error: ConnectionError,
         /// The frames of the graph that were rendered for the device that was lost and that
         /// nobody heard: they were still on their way to the speaker, as many as the latency at
-        /// its last callback holds. The sound does not come back to them. All frames before the
-        /// start of the range were heard. It is the same however late the loss is noticed.
+        /// its last callback holds. The sound does not come back to them. It is the same however
+        /// late the loss is noticed.
+        ///
+        /// The start of the range is good to one callback of the device, as the latency is
+        /// measured when a callback starts: up to that many frames before it may not have been
+        /// heard either.
         ///
         /// It is empty, and at the frame the sound goes on from, if no device that played was
         /// lost. For an input it is always empty.
@@ -707,10 +711,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.reopen(now);
             return;
         }
-        // New settings may be why it opens now.
-        if self.config != old_config {
-            self.start_lookup_over(now);
-        }
+        // The app may have set them because the chosen device is there now, so also equal ones.
+        self.start_lookup_over(now);
         if is_report_changed && !is_fading {
             self.report_running();
         }
@@ -1186,6 +1188,14 @@ impl<S: DeviceStream> DeviceConnection<S> {
         }
         self.other_devices = Some(others);
 
+        let is_known_to_fail = self
+            .failed_devices
+            .iter()
+            .any(|failed| is_chosen(failed.identity.id.as_ref()));
+        // One that was not there is there, and is tried as a new one.
+        if is_looked_up && is_found && !is_known_to_fail {
+            self.forget_lookup();
+        }
         let failed = self
             .failed_devices
             .iter()

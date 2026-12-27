@@ -203,13 +203,18 @@ impl fmt::Debug for OutputClock {
 
 /// Says at which frame of a graph to play what came in at a time, such as a key that was pressed.
 ///
-/// What came in is played a little later than it came, soon and at even distances. The delay grows
-/// with how long input takes to arrive, up to one callback of the device (or 10 ms, if that is
-/// more). Once it has grown to that, two keys that were pressed 3 ms apart are played 3 ms apart,
-/// however late each got here. Until then, one that got here later than all before it is played
-/// that much further from them. Something that took longer than the limit was stuck, and does not
-/// delay what comes after it. While the device stalls, nothing is put further ahead than that
-/// either. The delay starts again with each device that is opened.
+/// What came in is played a little later than it came, soon and at even distances. The delay it
+/// needs is the time it takes to arrive and then to reach a callback that can still play it. The
+/// delay grows to the longest that was needed, up to one callback of the device (or 10 ms, if that
+/// is more) beyond the least there can be. Two keys are then played as far apart as they were
+/// pressed if the second needs no longer delay than any before it, and not less than the longest by
+/// more than that margin. A callback that comes late uses up some of the margin.
+///
+/// One that needs a longer delay than all before it is played that much further from them. One that
+/// needs a longer delay than the limit was stuck, and does not delay what comes after it. While the
+/// device stalls, nothing is put further ahead than the margin. The delay starts again with each
+/// device that is opened, and if the latency becomes so much shorter that the delay is past the
+/// limit.
 ///
 /// One `InputTiming` is for one stream of input, such as one keyboard, or all that goes into one
 /// queue. The frames it returns never go back, so they can be pushed into a queue that wants them
@@ -256,17 +261,22 @@ impl InputTiming {
             self.delay = Samples::ZERO;
         }
         let earliest = status.earliest_frame(graph_latency);
-        let heard = status.frame_at(Instant::now());
-        let frame = match heard.zip(status.frame_at(at)).zip(status.sample_rate()) {
-            Some(((heard, heard_then), sample_rate)) => {
+        let frame = match status.frame_at(at).zip(status.sample_rate()) {
+            Some((heard_then, sample_rate)) => {
                 let max_age = MIN_MESSAGE_AGE.as_secs_f64() * sample_rate.get();
                 let max_age = status.max_callback.max(Samples::new(max_age as usize));
-                let max_delay = earliest.saturating_samples_since(heard) + max_age;
+                // Not what is heard now: that moves on through a callback while `earliest` stands,
+                // and would cut a delay that the next callback needs again.
+                let max_delay = status.ahead_of_heard_at_callback(earliest) + max_age;
                 let needed = earliest.saturating_samples_since(heard_then);
+                // Longer than the limit only if the latency is shorter now. Cut to the limit, it
+                // would put everything at the latest frame there is.
+                if self.delay > max_delay {
+                    self.delay = Samples::ZERO;
+                }
                 if needed <= max_delay {
                     self.delay = needed.max(self.delay);
                 }
-                self.delay = self.delay.min(max_delay);
                 (heard_then + self.delay).clamp(earliest, earliest + max_age)
             }
             // Nothing is heard yet.

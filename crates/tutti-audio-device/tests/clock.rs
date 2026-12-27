@@ -10,8 +10,8 @@ use tutti_audio_device::tutti_graph::{
 };
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
-    ConnectionConfig, ConnectionError, ConnectionEvent, GraphOutput, InputConnection, OutputClock,
-    OutputConnection, TestDevice,
+    ConnectionConfig, ConnectionError, ConnectionEvent, GraphOutput, InputConnection, InputTiming,
+    OutputClock, OutputConnection, TestDevice,
 };
 use tutti_rt_lock::Mutex;
 
@@ -264,7 +264,8 @@ fn input_is_played_soon_and_at_even_distances() {
 
 #[test]
 fn a_new_device_starts_the_delay_again() {
-    let a = TestDevice::new("a").with_latency(Duration::from_millis(200));
+    // The delay for `a` is still within the limit of `b`.
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(18));
     let b = TestDevice::new("b").with_latency(Duration::from_millis(10));
     let mut app = App::start(&[&a]);
     render(&a, 50);
@@ -558,4 +559,30 @@ fn no_clock_goes_back_whatever_happens() {
             }
         }
     }
+}
+
+/// The delay has grown for a key that waited long for its callback. A later callback that is late
+/// does not cut it.
+#[test]
+fn a_late_callback_does_not_bring_two_keys_closer() {
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(20));
+    let app = App::start(&[&a]);
+    render(&a, 50);
+    let clock = app.clock();
+    let (first, second) = in_no_time(|| {
+        let mut timing = clock.input_timing();
+        let press = |timing: &mut InputTiming| {
+            let at = Instant::now() - Duration::from_millis(8);
+            timing.frame(at, Samples::ZERO).unwrap()
+        };
+        let first = press(&mut timing);
+        // The next callback is 9 ms late by now.
+        a.advance(Duration::from_millis(9));
+        let second = press(&mut timing);
+        // Each try starts at the same phase.
+        render(&a, 1);
+        (first, second)
+    });
+    let distance = second.saturating_samples_since(first).get();
+    assert!((431..=433).contains(&distance), "{distance}");
 }

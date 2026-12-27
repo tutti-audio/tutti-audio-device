@@ -1926,3 +1926,40 @@ fn a_chosen_device_that_the_search_lists_by_itself_leaves_the_list_with_it() {
     let listed = lookups.connection.devices();
     assert!(listed.iter().all(|one| one.name != "chosen"), "{listed:?}");
 }
+
+#[test]
+fn a_chosen_device_that_is_switched_on_is_found_when_another_one_appears() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    assert_eq!(lookups.run_to(123, &[&other]), [0, 2, 6, 14, 30, 62, 122]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    // As a USB interface adds devices of the default system beside its own.
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(127, &[&chosen, &other]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_is_chosen_again_is_asked_for_at_once() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let config = ConnectionConfig::new().device(chosen.id());
+    let mut lookups = Lookups::with_config(&chosen, &[&other], config.clone());
+    lookups.run_to(123, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.connection.set_config(config, lookups.now);
+    lookups.run_to(127, &[&chosen, &other]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_comes_but_does_not_open_backs_off_anew() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(70, &[&other]);
+    // The next lookup is 122 seconds after the start, and finds it.
+    lookups.is_plugged_in.store(true, Relaxed);
+    let mut asked = lookups.run_to(137, &[&other]);
+    asked.dedup();
+    assert_eq!(asked, [122, 124, 128, 136]);
+}
