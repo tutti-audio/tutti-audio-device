@@ -2,16 +2,16 @@
 
 use crate::connection::{
     self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
-    lock_stream,
 };
 use crate::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, Input, InputDevice,
     InputStatus, OpenDevice, StopError,
 };
 use core::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tutti_graph::{Float, Frame, Seconds};
 use tutti_nodes_inlet::{InletPositions, InletWriter};
+use tutti_rt_lock::Mutex;
 use web_time::Instant;
 
 /// A microphone or line input of a graph, which stays while devices come and go.
@@ -257,7 +257,7 @@ trait ReadInput: Send + Sync {
 
 impl<F: Float> ReadInput for Mutex<SharedStream<Input<F>>> {
     fn status(&self) -> Option<InputStatus> {
-        lock_stream(self).stream.as_ref().map(Input::status)
+        self.lock().stream.as_ref().map(Input::status)
     }
 }
 

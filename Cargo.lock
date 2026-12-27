@@ -1695,6 +1695,7 @@ dependencies = [
  "tutti-buffers",
  "tutti-graph",
  "tutti-nodes-inlet",
+ "tutti-rt-lock",
  "tutti-rt-metrics",
  "tutti-rt-notify",
  "tutti-rt-panic",

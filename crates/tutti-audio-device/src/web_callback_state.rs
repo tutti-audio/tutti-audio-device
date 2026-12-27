@@ -10,6 +10,11 @@
 //! wait. The state is then lost. It would also be lost if a backend rendered on another thread and
 //! were rendering at that moment, which cpal's WebAudio does not.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "the state of a callback that panicked is half changed, and only std's lock knows it"
+)]
+
 use std::sync::{Arc, Mutex};
 
 /// The control side's end.

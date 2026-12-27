@@ -1,5 +1,10 @@
 //! A device for tests.
 
+#![expect(
+    clippy::disallowed_types,
+    reason = "a test can use the device in its callback, where the shared lock panics"
+)]
+
 use crate::{
     DeviceError, DeviceErrorKind, DeviceId, InputCallback, InputDevice, InputTime, OutputCallback,
     OutputDevice, OutputTime, Reporter, Stream, StreamConfig,
