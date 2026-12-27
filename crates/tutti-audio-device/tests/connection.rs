@@ -9,14 +9,15 @@ use std::thread;
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::{ChannelCount, ChannelMap, SoundSystem};
 use tutti_audio_device::tutti_graph::{
-    Float, Frame, Graph, NodeKey, Port, SampleRate, Samples, Seconds, Wire,
+    Float, Frame, Graph, MaxBlock, NodeKey, Port, SampleRate, Samples, Seconds, Wire,
 };
 use tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
-    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, DeviceErrorKind, DeviceId,
-    GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock, OutputConnection,
-    OutputDevice, Reporter, StopError, Stream, StreamConfig, TestDevice,
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, DeviceError,
+    DeviceErrorKind, DeviceId, GraphOutput, InputClock, InputConnection, OutputCallback,
+    OutputClock, OutputConnection, OutputDevice, Reporter, StopError, Stream, StreamConfig,
+    TestDevice,
 };
 use tutti_rt_lock::Mutex;
 
@@ -61,7 +62,7 @@ fn start_app_with_outputs(
     let device_list: DeviceList = Arc::new(Mutex::new(devices.iter().copied().cloned().collect()));
     let search_count = Arc::new(Mutex::new(0));
     let (listed, counted) = (Arc::clone(&device_list), Arc::clone(&search_count));
-    let find_devices = move || {
+    let find_devices = move |_: Option<&DeviceId>| {
         *counted.lock() += 1;
         listed.lock().clone()
     };
@@ -88,10 +89,13 @@ impl TestApp {
                 events.push(match event {
                     ConnectionEvent::Opened(device) => format!("opened {}", device.name),
                     ConnectionEvent::Running => "running".into(),
+                    ConnectionEvent::WaitingForUser(device) => format!("waiting {}", device.name),
+                    // Tests of the list read it themselves.
+                    ConnectionEvent::DevicesChanged => continue,
                     ConnectionEvent::NotOpened { name, .. } => format!("not {name}"),
-                    ConnectionEvent::Lost(error) => format!("lost: {error}"),
+                    ConnectionEvent::Lost { error, .. } => format!("lost: {error}"),
                     ConnectionEvent::Notice(error) => format!("notice: {error}"),
-                    ConnectionEvent::Ended(error) => format!("ended: {error}"),
+                    ConnectionEvent::Ended { error, .. } => format!("ended: {error}"),
                     _ => unreachable!(),
                 });
             }
@@ -400,7 +404,7 @@ fn stop_gives_the_renderer_back() {
         renderer,
         [speakers],
         ConnectionConfig::new(),
-        Vec::<TestDevice>::new,
+        |_: Option<&DeviceId>| Vec::<TestDevice>::new(),
     );
     assert_eq!(next.clock().rendered(), rendered);
 
@@ -487,7 +491,7 @@ fn a_loss_is_told_before_the_next_device_is_opened() {
     a.unplug();
     assert_eq!(app.connection.poll(app.now), Some(app.now));
     let event = app.connection.next_event();
-    assert!(matches!(event, Some(ConnectionEvent::Lost(_))));
+    assert!(matches!(event, Some(ConnectionEvent::Lost { .. })));
     assert!(app.connection.device().is_none() && b.open_count() == 0);
     assert!(app.connection.poll(app.now).is_some());
     assert_eq!(b.open_count(), 1);
@@ -536,9 +540,10 @@ fn a_backend_that_keeps_the_graph_ends_the_connection() {
 /// more.
 #[test]
 fn a_loop_that_ends_with_the_connection_reads_why() {
-    let a = device("a");
+    let a = device("a").with_latency(ms(10));
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(100), &[&a]);
+    let clock = app.connection.clock();
     a.keep_callbacks();
     a.unplug();
     let mut last = None;
@@ -547,8 +552,15 @@ fn a_loop_that_ends_with_the_connection_reads_why() {
             last = Some(event);
         }
     }
-    let ended = ConnectionEvent::Ended(ConnectionError::NotClosed);
-    assert_eq!(last, Some(ended));
+    let Some(ConnectionEvent::Ended { error, unheard }) = last else {
+        panic!("{last:?}");
+    };
+    assert_eq!(error, ConnectionError::NotClosed);
+    // What was on its way to the device goes with it.
+    assert!(
+        unheard.start < unheard.end && unheard.end == clock.rendered(),
+        "{unheard:?}"
+    );
 }
 
 #[test]
@@ -568,13 +580,21 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
     a.wait_for_user(true);
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     assert!(!app.connection.is_waiting_for_user());
-    assert_eq!(app.run(ms(60_000), &[]), ["opened a", "running"]);
+    assert_eq!(app.run(ms(60_000), &[]), ["opened a", "waiting a"]);
     assert!(app.connection.is_waiting_for_user());
+    assert!(matches!(
+        app.connection.state(),
+        ConnectionState::WaitingForUser(device) if device.name == "a"
+    ));
 
     // The click. The next poll starts the sound.
     a.wait_for_user(false);
-    assert_eq!(app.run(ms(100), &[]), [""; 0]);
+    assert_eq!(app.run(ms(100), &[]), ["running"]);
     assert!(!app.connection.is_waiting_for_user());
+    assert!(matches!(
+        app.connection.state(),
+        ConnectionState::Running(_)
+    ));
     assert!(a.render(4).is_some());
 
     // From here on it can stall. It is opened once more, since it has worked.
@@ -1021,7 +1041,7 @@ fn connect_quirky(
         .unwrap();
     parts.graph.commit().unwrap();
     let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
-    let find_devices = move || devices.lock().clone();
+    let find_devices = move |_: Option<&DeviceId>| devices.lock().clone();
     let connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
     (connection, parts.graph)
 }
@@ -1102,7 +1122,7 @@ fn assert_ended(connection: &mut OutputConnection<f32>, now: Instant) {
     while let Some(event) = connection.next_event() {
         last = Some(event);
     }
-    assert!(matches!(last, Some(ConnectionEvent::Ended(_))));
+    assert!(matches!(last, Some(ConnectionEvent::Ended { .. })));
     assert!(connection.device().is_none() && connection.poll(now).is_none());
 }
 
@@ -1215,8 +1235,10 @@ fn connect_input(
 ) -> (InputConnection<f32>, impl Sized + use<>) {
     let (node, writer) = Inlet::<f32>::new(map, Samples::new(48_000), SampleRate::HZ_48000);
     let list: Vec<_> = devices.iter().copied().cloned().collect();
-    let find_devices = move || list.clone();
-    (InputConnection::new(writer, config, find_devices), node)
+    let find_devices = move |_: Option<&DeviceId>| list.clone();
+    let max_block = Samples::new(512);
+    let connection = InputConnection::new(writer, max_block, config, find_devices);
+    (connection, node)
 }
 
 #[test]
@@ -1264,9 +1286,10 @@ fn an_input_records_the_channels_that_were_chosen() {
     connection.poll(Instant::now()).unwrap();
     assert!(matches!(
         connection.next_event(),
-        Some(ConnectionEvent::Lost(
-            ConnectionError::ChannelMismatch { .. }
-        ))
+        Some(ConnectionEvent::Lost {
+            error: ConnectionError::ChannelMismatch { .. },
+            ..
+        })
     ));
 }
 
@@ -1301,8 +1324,10 @@ impl Monitor {
         let microphones: Vec<_> = microphones.iter().copied().cloned().collect();
         let config = ConnectionConfig::new;
         let mut monitor = Self {
-            input: InputConnection::new(writer, config(), move || microphones.clone()),
-            output: OutputConnection::new(parts.renderer, outputs, config(), move || {
+            input: InputConnection::new(writer, Samples::new(512), config(), move |_| {
+                microphones.clone()
+            }),
+            output: OutputConnection::new(parts.renderer, outputs, config(), move |_| {
                 [found.clone()]
             }),
             speaker,
@@ -1463,4 +1488,595 @@ fn a_clock_does_not_guess_where_a_recording_is_after_frames_were_dropped() {
     monitor.poll();
     let without_device = clock.graph_frame_at(Instant::now() - ms(10));
     assert_eq!(without_device, None);
+}
+
+#[test]
+fn choosing_the_device_that_plays_leaves_it_alone() {
+    let (a, b) = (device("a"), device("b"));
+    let mut app = start_app(&[&a, &b], ConnectionConfig::new());
+    app.run(ms(100), &[&a]);
+    let chosen = ConnectionConfig::new().device(a.id());
+    app.connection.set_config(chosen, app.now);
+    assert_eq!(app.run(ms(3_000), &[&a]), [""; 0]);
+    assert_eq!(a.open_count(), 1);
+}
+
+#[test]
+fn choosing_the_device_that_stood_in_says_that_it_no_longer_does() {
+    let (a, b) = (device("a"), device("b"));
+    let config = ConnectionConfig::new().device(b.id());
+    let mut app = start_app(&[&a], config);
+    app.run(ms(100), &[&a]);
+    assert!(app.connection.device().unwrap().is_fallback);
+    let chosen = ConnectionConfig::new().device(a.id());
+    app.connection.set_config(chosen, app.now);
+    let ConnectionState::Running(open) = app.connection.state() else {
+        panic!("{:?}", app.connection.state());
+    };
+    assert!(!open.is_fallback);
+    assert_eq!(app.run(ms(3_000), &[&a]), ["running"]);
+    assert_eq!((a.open_count(), b.open_count()), (1, 0));
+}
+
+#[test]
+fn a_list_in_another_order_is_the_same_list() {
+    let (a, b, c, d) = (device("a"), device("b"), device("c"), device("d"));
+    let mut app = start_app(&[&a, &b, &c], ConnectionConfig::new());
+    app.run(ms(100), &[&a]);
+    // Read the events of each poll, also those that the helper leaves out.
+    let changes = |app: &mut TestApp, devices: &[&TestDevice]| {
+        app.set_devices(devices);
+        a.render(480);
+        app.now += ms(2_000);
+        let _ = app.connection.poll(app.now);
+        let events = std::iter::from_fn(|| app.connection.next_event());
+        events
+            .filter(|event| *event == ConnectionEvent::DevicesChanged)
+            .count()
+    };
+    // The first stays, so that the same device plays.
+    assert_eq!(changes(&mut app, &[&a, &c, &b]), 0);
+    assert_eq!(changes(&mut app, &[&a, &c, &b, &d]), 1);
+}
+
+#[test]
+fn a_list_that_changes_unread_is_reported_once() {
+    let (a, b) = (device("a"), device("b"));
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(100), &[&a]);
+    for devices in [vec![&a, &b], vec![&a], vec![&a, &b]] {
+        app.set_devices(&devices);
+        // The device goes on, so that it is not taken for one that stopped.
+        a.render(480);
+        app.now += ms(2_000);
+        let _ = app.connection.poll(app.now);
+    }
+    let events = std::iter::from_fn(|| app.connection.next_event());
+    let changes = events.filter(|event| *event == ConnectionEvent::DevicesChanged);
+    assert_eq!(changes.count(), 1);
+}
+
+#[test]
+fn the_wait_for_the_user_ends_at_the_poll_that_asks_again() {
+    let a = device("a");
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    assert_eq!(app.run(ms(100), &[]), ["opened a", "waiting a"]);
+    a.wait_for_user(false);
+    let _ = app.connection.poll(app.now);
+    let events = std::iter::from_fn(|| app.connection.next_event());
+    assert_eq!(events.collect::<Vec<_>>(), [ConnectionEvent::Running]);
+}
+
+#[test]
+fn a_device_that_is_lost_as_the_wait_ends_is_not_said_to_run() {
+    let a = device("a");
+    a.wait_for_user(true);
+    let mut app = start_app(&[&a], ConnectionConfig::new());
+    app.run(ms(100), &[]);
+    a.wait_for_user(false);
+    a.drop_callbacks();
+    let _ = app.connection.poll(app.now);
+    let events: Vec<_> = std::iter::from_fn(|| app.connection.next_event()).collect();
+    assert!(
+        matches!(events[..], [ConnectionEvent::Lost { .. }]),
+        "{events:?}"
+    );
+}
+
+/// A connection with a chosen device that the search only gives when it is asked for it, as one of
+/// another audio system. Returns how long after the start it was asked for.
+struct Lookups {
+    connection: OutputConnection<f32>,
+    /// Whether the chosen device is there.
+    is_plugged_in: Arc<AtomicBool>,
+    /// The devices that are listed without being asked for.
+    others: DeviceList,
+    events: Vec<ConnectionEvent>,
+    asked_at: Arc<Mutex<Vec<u64>>>,
+    seconds: Arc<Mutex<u64>>,
+    start: Instant,
+    now: Instant,
+    _graph: Graph<f32>,
+}
+
+impl Lookups {
+    fn new(chosen: &TestDevice, others: &[&TestDevice]) -> Self {
+        let config = ConnectionConfig::new().device(chosen.id());
+        Self::with_config(chosen, others, config)
+    }
+
+    fn with_config(chosen: &TestDevice, others: &[&TestDevice], config: ConnectionConfig) -> Self {
+        let mut parts = Graph::<f32>::builder().build().unwrap();
+        parts
+            .graph
+            .add_output(SPEAKERS, ChannelMap::STEREO)
+            .unwrap();
+        parts.graph.commit().unwrap();
+        let is_plugged_in = Arc::new(AtomicBool::new(false));
+        let asked_at = Arc::new(Mutex::new(Vec::new()));
+        let seconds = Arc::new(Mutex::new(0));
+        let others: DeviceList = Arc::new(Mutex::new(others.iter().copied().cloned().collect()));
+        let find_devices = {
+            let others = Arc::clone(&others);
+            let chosen = chosen.clone();
+            let is_plugged_in = Arc::clone(&is_plugged_in);
+            let (asked_at, seconds) = (Arc::clone(&asked_at), Arc::clone(&seconds));
+            move |wanted: Option<&DeviceId>| {
+                let mut devices = others.lock().clone();
+                if wanted == Some(&chosen.id()) {
+                    asked_at.lock().push(*seconds.lock());
+                    if is_plugged_in.load(Relaxed) {
+                        devices.push(chosen.clone());
+                    }
+                }
+                devices
+            }
+        };
+        let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+        let start = Instant::now();
+        Self {
+            connection: OutputConnection::new(parts.renderer, [speakers], config, find_devices),
+            is_plugged_in,
+            others,
+            events: Vec::new(),
+            asked_at,
+            seconds,
+            start,
+            now: start,
+            _graph: parts.graph,
+        }
+    }
+
+    /// Runs until `seconds` after the start, with `playing` asking for sound, and returns when
+    /// the chosen device was asked for meanwhile.
+    fn run_to(&mut self, seconds: u64, playing: &[&TestDevice]) -> Vec<u64> {
+        let end = self.start + ms(1_000 * seconds);
+        // Bounded, so that a connection that never waits fails the test.
+        for _ in 0..100_000 {
+            *self.seconds.lock() = (self.now - self.start).as_secs();
+            let next = self.connection.poll(self.now).unwrap();
+            let connection = &mut self.connection;
+            self.events
+                .extend(std::iter::from_fn(|| connection.next_event()));
+            if next > end {
+                break;
+            }
+            let frames = ((next - self.now).as_secs_f64() * 48_000.0) as usize;
+            for device in playing {
+                device.render(frames);
+            }
+            self.now = next;
+        }
+        std::mem::take(&mut *self.asked_at.lock())
+    }
+}
+
+#[test]
+fn a_chosen_device_that_is_missing_is_asked_for_less_and_less_often() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    let asked = lookups.run_to(200, &[&other]);
+    assert_eq!(asked, [0, 2, 6, 14, 30, 62, 122, 182]);
+    lookups.connection.reopen(lookups.now);
+    let asked = lookups.run_to(203, &[&other]);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+}
+
+#[test]
+fn a_chosen_device_that_runs_is_not_asked_for_and_stays_in_the_list() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(7, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    // Found at the next lookup, which is 14 seconds after the start, and asked for once more to
+    // open it.
+    assert_eq!(lookups.run_to(20, &[&chosen, &other]), [14, 14]);
+    let asked = lookups.run_to(40, &[&chosen]);
+    assert_eq!(asked, [0; 0]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+    let listed = lookups.connection.devices();
+    assert!(listed.iter().any(|one| one.name == "chosen"), "{listed:?}");
+    // Lost again, it is asked for at once, and then from the shortest wait.
+    lookups.is_plugged_in.store(false, Relaxed);
+    chosen.unplug();
+    let asked = lookups.run_to(48, &[&other]);
+    let waits: Vec<_> = asked.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert_eq!(waits, [2, 4], "{asked:?}");
+}
+
+#[test]
+fn a_device_is_asked_for_at_once_when_it_is_chosen() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(20, &[&other]);
+    // The one that stands in is chosen, and then the missing one again.
+    let now = lookups.now;
+    let config = ConnectionConfig::new().device(other.id());
+    lookups.connection.set_config(config, now);
+    lookups.run_to(21, &[&other]);
+    let config = ConnectionConfig::new().device(chosen.id());
+    lookups.connection.set_config(config, now);
+    assert!(!lookups.run_to(22, &[&other]).is_empty());
+}
+
+#[test]
+fn a_device_is_asked_for_the_graph_s_largest_block() {
+    let a = device("a");
+    let mut parts = Graph::<f32>::builder()
+        .max_block(MaxBlock::new(Samples::new(256)).unwrap())
+        .build()
+        .unwrap();
+    parts
+        .graph
+        .add_output(SPEAKERS, ChannelMap::STEREO)
+        .unwrap();
+    parts.graph.commit().unwrap();
+    let found = a.clone();
+    let mut connection = OutputConnection::new(
+        parts.renderer,
+        [GraphOutput::new(SPEAKERS, ChannelMap::STEREO)],
+        ConnectionConfig::new(),
+        move |_| [found.clone()],
+    );
+    connection.poll(Instant::now()).unwrap();
+    assert_eq!(
+        a.opened_output().unwrap().buffer_size,
+        Some(Samples::new(256))
+    );
+}
+
+#[test]
+fn an_input_is_asked_for_the_largest_block_of_its_graph() {
+    let a = device("a").with_channels(ChannelMap::MONO);
+    let (_node, writer) =
+        Inlet::<f32>::new(ChannelMap::MONO, Samples::new(48_000), SampleRate::HZ_48000);
+    let found = a.clone();
+    let max_block = Samples::new(256);
+    let config = ConnectionConfig::new();
+    let mut connection = InputConnection::new(writer, max_block, config, move |_| [found.clone()]);
+    connection.poll(Instant::now()).unwrap();
+    assert_eq!(a.opened_input().unwrap().buffer_size, Some(max_block));
+}
+
+#[test]
+fn settings_cannot_make_an_inlet_that_takes_all_the_memory() {
+    let rate = SampleRate::HZ_48000;
+    let max_block = Samples::new(512);
+    // No device has a second in its buffer.
+    let long = ConnectionConfig::new().buffer_size(Samples::new(1 << 40));
+    let parts = long.input_inlet::<f32>(max_block, rate);
+    let most = Samples::new((48_000 + 512) * 8);
+    assert!(parts.writer.remaining_capacity() <= most);
+    // Nor so many channels.
+    let wide = ConnectionConfig::new().channels([1024]);
+    for wide in [wide, ConnectionConfig::new().channels(0..=u16::MAX)] {
+        let parts = wide.input_inlet::<f32>(max_block, rate);
+        assert_eq!(parts.writer.map().channels().count(), 1);
+    }
+}
+
+#[test]
+fn no_device_is_opened_with_channels_that_none_has() {
+    let a = device("a");
+    let is_mismatch = |event: Option<ConnectionEvent>| {
+        matches!(
+            event,
+            Some(ConnectionEvent::Lost {
+                error: ConnectionError::ChannelMismatch { .. },
+                ..
+            })
+        )
+    };
+    let config = ConnectionConfig::new().channels([0, u16::MAX]);
+    let mut app = start_app(&[&a], config.clone());
+    let _ = app.connection.poll(app.now);
+    assert!(is_mismatch(app.connection.next_event()));
+    let (mut connection, _node) = connect_input(&[&a], ChannelMap::STEREO, config);
+    connection.poll(Instant::now()).unwrap();
+    assert!(is_mismatch(connection.next_event()));
+    assert_eq!(a.open_count(), 0);
+}
+
+#[test]
+fn a_loss_asks_for_the_missing_device_at_once() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    // The next lookup would be 30 seconds after the start.
+    assert_eq!(lookups.run_to(20, &[&other]), [0, 2, 6, 14]);
+    other.report_error(DeviceErrorKind::NotAvailable);
+    assert!(!lookups.run_to(22, &[&other]).is_empty());
+}
+
+#[test]
+fn a_choice_that_is_taken_back_while_the_sound_fades_is_reported_once() {
+    let (a, b) = (device("a"), device("b"));
+    let mut app = start_app(&[&a, &b], ConnectionConfig::new());
+    app.run(ms(100), &[&a]);
+    app.connection
+        .set_config(ConnectionConfig::new().device(b.id()), app.now);
+    app.connection
+        .set_config(ConnectionConfig::new().device(a.id()), app.now);
+    assert_eq!(app.run(ms(3_000), &[&a]), ["opened a", "running"]);
+    assert_eq!(b.open_count(), 0);
+}
+
+#[test]
+fn a_chosen_device_that_does_not_open_is_asked_for_less_and_less_often() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    let asked = lookups.run_to(150, &[&other]);
+    assert_eq!(asked, [0, 2, 6, 14, 30, 62, 122]);
+    assert_eq!(lookups.connection.device().unwrap().name, "other");
+    // It stays in the list meanwhile, and the list does not change to and fro.
+    assert_eq!(lookups.connection.devices().len(), 2);
+    let events = std::mem::take(&mut lookups.events);
+    let changes = events
+        .iter()
+        .filter(|event| **event == ConnectionEvent::DevicesChanged);
+    assert_eq!(changes.count(), 0, "{events:?}");
+}
+
+#[test]
+fn new_settings_and_a_new_device_ask_for_the_chosen_one_at_once() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(40, &[&other]);
+    // The next lookup would be 62 seconds after the start.
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .latency_offset(Seconds::new(0.01));
+    lookups.connection.set_config(config, lookups.now);
+    let asked = lookups.run_to(50, &[&other]);
+    assert!(matches!(asked[..], [39..=42, ..]), "{asked:?}");
+    lookups.others.lock().push(new.clone());
+    let asked = lookups.run_to(54, &[&other]);
+    assert!(matches!(asked[..], [50..=52, ..]), "{asked:?}");
+}
+
+#[test]
+fn a_chosen_device_alone_is_tried_at_each_lookup() {
+    let chosen = device("chosen");
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .without_fallback();
+    let mut lookups = Lookups::with_config(&chosen, &[], config);
+    lookups.is_plugged_in.store(true, Relaxed);
+    assert_eq!(lookups.run_to(20, &[]), [0, 2, 6, 14]);
+    // The reason stays, although the searches between the lookups find nothing.
+    let events = std::mem::take(&mut lookups.events);
+    assert!(
+        matches!(
+            events[..],
+            [ConnectionEvent::Lost {
+                error: ConnectionError::Device(_),
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+    chosen.refuse_to_open(None);
+    assert_eq!(lookups.run_to(31, &[&chosen]), [30]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_opens_again_after_it_worked_is_not_delayed() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(20, &[&chosen]);
+    chosen.report_error(DeviceErrorKind::Invalidated);
+    assert!(!lookups.run_to(21, &[&chosen]).is_empty());
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn new_settings_try_a_chosen_device_at_once_if_nothing_plays() {
+    let chosen = device("chosen");
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let config = ConnectionConfig::new()
+        .device(chosen.id())
+        .without_fallback();
+    let mut lookups = Lookups::with_config(&chosen, &[], config.clone());
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(40, &[]);
+    // It would be tried again 62 seconds after the start.
+    chosen.refuse_to_open(None);
+    let config = config.latency_offset(Seconds::new(0.01));
+    lookups.connection.set_config(config, lookups.now);
+    lookups.run_to(43, &[&chosen]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_the_search_lists_by_itself_leaves_the_list_with_it() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&chosen, &other]);
+    lookups.run_to(15, &[&other]);
+    lookups.others.lock().remove(0);
+    // The next lookup is 30 seconds after the start, and the list does not wait for it.
+    assert_eq!(lookups.run_to(19, &[&other]), [0; 0]);
+    let listed = lookups.connection.devices();
+    assert!(listed.iter().all(|one| one.name != "chosen"), "{listed:?}");
+}
+
+#[test]
+fn a_chosen_device_that_is_switched_on_is_found_when_another_one_appears() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    assert_eq!(lookups.run_to(123, &[&other]), [0, 2, 6, 14, 30, 62, 122]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    // As a USB interface adds devices of the default system beside its own.
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(127, &[&chosen, &other]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_is_chosen_again_is_asked_for_at_once() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let config = ConnectionConfig::new().device(chosen.id());
+    let mut lookups = Lookups::with_config(&chosen, &[&other], config.clone());
+    lookups.run_to(123, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.connection.set_config(config, lookups.now);
+    lookups.run_to(127, &[&chosen, &other]);
+    assert_eq!(lookups.connection.device().unwrap().name, "chosen");
+}
+
+#[test]
+fn a_chosen_device_that_comes_but_does_not_open_backs_off_anew() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(70, &[&other]);
+    // The next lookup is 122 seconds after the start, and finds it.
+    lookups.is_plugged_in.store(true, Relaxed);
+    let mut asked = lookups.run_to(137, &[&other]);
+    asked.dedup();
+    assert_eq!(asked, [122, 124, 128, 136]);
+}
+
+/// A search as an app may write it: the device that was looked up, the default one and all of
+/// them. A lookup may give the saved one under another id, as cpal's and the stable one differ.
+#[test]
+fn a_lookup_that_lists_more_does_not_make_it_search_all_the_time() {
+    let (a, b, other_form) = (device("a"), device("b"), device("saved in another form"));
+    let mut parts = Graph::<f32>::builder().build().unwrap();
+    parts
+        .graph
+        .add_output(SPEAKERS, ChannelMap::STEREO)
+        .unwrap();
+    parts.graph.commit().unwrap();
+    let search_count = Arc::new(Mutex::new(0));
+    let lookup_count = Arc::new(Mutex::new(0));
+    let find_devices = {
+        let (a, b) = (a.clone(), b.clone());
+        let search_count = Arc::clone(&search_count);
+        let lookup_count = Arc::clone(&lookup_count);
+        move |wanted: Option<&DeviceId>| {
+            *search_count.lock() += 1;
+            // From the second lookup on, it gives one that no other search lists.
+            let looked_up = wanted.and_then(|_| {
+                let mut count = lookup_count.lock();
+                *count += 1;
+                (*count > 1).then(|| other_form.clone())
+            });
+            let default = [b.clone()];
+            let all = [a.clone(), b.clone()];
+            looked_up.into_iter().chain(default).chain(all)
+        }
+    };
+    let config = ConnectionConfig::new().device(DeviceId::new("saved"));
+    let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
+    let mut connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
+    let start = Instant::now();
+    let mut now = start;
+    for _ in 0..10_000 {
+        let next = connection.poll(now).unwrap();
+        while connection.next_event().is_some() {}
+        if next > start + ms(100_000) {
+            break;
+        }
+        b.render(((next - now).as_secs_f64() * 48_000.0) as usize);
+        now = next;
+    }
+    // Every two seconds.
+    let search_count = *search_count.lock();
+    assert!((50..=55).contains(&search_count), "{search_count}");
+    // At 0, 2, 6, 14, 30 and 62 seconds: a lookup does not start the distances again.
+    assert_eq!(*lookup_count.lock(), 6);
+}
+
+#[test]
+fn a_device_that_comes_and_goes_is_new_once() {
+    let (chosen, other) = (device("chosen"), device("other"));
+    let (flickering, new) = (device("flickering"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    let mut asked = Vec::new();
+    for seconds in (2..=200).step_by(2) {
+        {
+            let mut others = lookups.others.lock();
+            others.truncate(1);
+            if seconds % 4 == 0 {
+                others.push(flickering.clone());
+            }
+        }
+        asked.extend(lookups.run_to(seconds, &[&other]));
+    }
+    // Once from the start again, when it first appeared.
+    assert!(asked.len() <= 11, "{asked:?}");
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(204, &[&other]).is_empty());
+}
+
+#[test]
+fn a_device_that_is_lost_before_it_asked_for_sound_does_not_hurry_the_lookup() {
+    let (chosen, mute) = (device("chosen"), device("mute"));
+    let mut lookups = Lookups::new(&chosen, &[&mute]);
+    // It never asks, so it is given up after two seconds, again and again.
+    let asked = lookups.run_to(60, &[]);
+    assert!(asked.len() <= 6, "{asked:?}");
+}
+
+#[test]
+fn a_device_seen_before_the_chosen_one_ran_is_new_again_after_its_loss() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(10, &[&chosen]);
+    // While it runs, one comes and goes.
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(14, &[&chosen]);
+    lookups.others.lock().truncate(1);
+    lookups.is_plugged_in.store(false, Relaxed);
+    chosen.unplug();
+    assert_eq!(lookups.run_to(130, &[&other]), [14, 16, 20, 28, 44, 76]);
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(134, &[&other]).is_empty());
+}
+
+#[test]
+fn a_device_seen_before_the_chosen_one_was_found_is_new_again_after_it() {
+    let (chosen, other, new) = (device("chosen"), device("other"), device("new"));
+    chosen.refuse_to_open(DeviceErrorKind::Busy);
+    let mut lookups = Lookups::new(&chosen, &[&other]);
+    lookups.run_to(10, &[&other]);
+    lookups.others.lock().push(new.clone());
+    lookups.run_to(20, &[&other]);
+    lookups.others.lock().truncate(1);
+    // It is there for the lookup at 30 seconds, does not open, and is gone again.
+    lookups.is_plugged_in.store(true, Relaxed);
+    lookups.run_to(31, &[&other]);
+    lookups.is_plugged_in.store(false, Relaxed);
+    lookups.run_to(130, &[&other]);
+    lookups.others.lock().push(new.clone());
+    assert!(!lookups.run_to(134, &[&other]).is_empty());
 }

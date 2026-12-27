@@ -1,6 +1,7 @@
 //! What a callback has counted, read from the control side as one reading.
 
 use bytemuck::{Pod, Zeroable};
+use core::ops::Range;
 use std::cell::Cell;
 use std::time::Duration;
 use tutti_graph::{Frame, SampleRate, Samples, Seconds};
@@ -151,6 +152,38 @@ impl OutputStatus {
                 .saturating_add(graph_latency.get() as u64)
                 .saturating_add(self.max_callback.get() as u64),
         )
+    }
+
+    /// The frames on their way to the speaker as of the newest callback, up to what is rendered:
+    /// those that nobody hears if the device is lost then. They are as many as its latency holds.
+    ///
+    /// It does not ask what time it is, so it says the same however late the loss is noticed.
+    pub(crate) fn on_its_way(&self) -> Range<Frame> {
+        let end = self.rendered.get();
+        let latency = self.latency.unwrap_or_default().as_secs_f64();
+        let count = self
+            .sample_rate()
+            .map_or(0, |rate| (latency * rate.get()).round() as u64);
+        // What came before this stream was not played by it.
+        let start = end.saturating_sub(count).max(self.start_frame.get());
+        Frame::new(start.min(end))..self.rendered
+    }
+
+    /// How far `frame` is ahead of what was heard as the newest timed callback came. It does not
+    /// ask what time it is, so it does not change from one callback to the next of one size.
+    pub(crate) fn ahead_of_heard_at_callback(&self, frame: Frame) -> Samples {
+        let Some(newest) = self.heard_frame else {
+            return Samples::ZERO;
+        };
+        let latency = self.latency.unwrap_or_default().as_secs_f64();
+        let latency = (latency * newest.rate.get()).round() as u64;
+        let ahead = frame.get().saturating_sub(newest.frame);
+        Samples::new(usize::try_from(ahead.saturating_add(latency)).unwrap_or(usize::MAX))
+    }
+
+    /// The graph's sample rate, once a callback has said when its frames are heard.
+    pub(crate) fn sample_rate(&self) -> Option<SampleRate> {
+        Some(self.heard_frame?.rate)
     }
 
     /// Returns when `frame` is heard at the speaker.

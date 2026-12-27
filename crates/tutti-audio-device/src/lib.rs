@@ -45,7 +45,10 @@
 //! rate, use [`Input::open_resampled`].
 //!
 //! **To keep playing while devices come and go**, use an [`OutputConnection`], and an
-//! [`InputConnection`] to record. They do the next two things for you.
+//! [`InputConnection`] to record. They do the next two things for you. A [`ConnectionConfig`]
+//! holds what a user chooses, the device among it, and can be saved. The connection says where it
+//! is with [`state`](OutputConnection::state), and which devices there are with
+//! [`devices`](OutputConnection::devices).
 //!
 //! **To move to another device**, call [`Output::stop`], which returns the renderer, and open a
 //! new `Output` with it. Call [`Output::fade_out`] first, so that the sound does not
@@ -58,8 +61,12 @@
 //! **To measure the stream** (delay, load, lost sound), read [`Output::status`] for a
 //! [`OutputStatus`] and [`Input::status`] for an [`InputStatus`].
 //!
-//! **To line something up with what is heard**, such as a cursor on screen or a change of tempo,
-//! use [`OutputStatus::heard_at`], [`OutputStatus::frame_at`] and [`OutputStatus::earliest_frame`].
+//! **To line something up with what is heard**, take the [`OutputClock`] of a connection. Its
+//! [`heard`](OutputClock::heard) frame is for a cursor on the screen, an [`InputTiming`] places a
+//! key or a message on the graph, an [`OutputTiming`] says when to send one, and
+//! [`InputClock::delay_behind`] how far to move a recording back. For one open device, without a
+//! connection, there are [`OutputStatus::heard_at`], [`OutputStatus::frame_at`] and
+//! [`OutputStatus::earliest_frame`].
 //!
 //! **To run without a sound card**, open a [`SilentDevice`]. For the tests of your program there is
 //! `TestDevice`, behind the `test-device` feature.
@@ -90,6 +97,7 @@ compile_error!(
 
 #[cfg(not(target_arch = "wasm32"))]
 mod callback_state;
+mod clock;
 mod connection;
 mod device;
 mod error;
@@ -114,15 +122,18 @@ mod web_callback_state;
 #[cfg(target_arch = "wasm32")]
 use web_callback_state as callback_state;
 
-pub use connection::{ConnectionConfig, ConnectionError, ConnectionEvent, OpenDevice};
+pub use clock::{InputTiming, OutputClock, OutputTiming};
+pub use connection::{
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, ListedDevice, OpenDevice,
+};
 pub use device::{InputDevice, OutputDevice, Stream, StreamConfig};
 pub use error::{DeviceError, DeviceErrorKind, OpenError, OpenErrorKind, StopError};
 pub use events::{Event, Reporter};
 pub use id::DeviceId;
 pub use input::{Input, InputCallback, InputTime};
-pub use input_connection::{InputClock, InputConnection};
+pub use input_connection::{InputClock, InputConnection, InputInlet};
 pub use output::{Output, OutputCallback, OutputTime};
-pub use output_connection::{GraphOutput, OutputClock, OutputConnection};
+pub use output_connection::{GraphOutput, OutputConnection};
 pub use routing::Routing;
 pub use silent::SilentDevice;
 pub use stall::StallTimer;

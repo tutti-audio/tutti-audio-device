@@ -12,11 +12,11 @@ use tutti_cpal::Device;
 use tutti_cpal::tutti_audio_device::tutti_graph::{ChannelMap, SampleRate};
 use tutti_cpal::tutti_audio_device::web_time::Instant;
 use tutti_cpal::tutti_audio_device::{
-    ConnectionConfig, ConnectionEvent, GraphOutput, OutputConnection,
+    ConnectionConfig, ConnectionEvent, DeviceId, GraphOutput, OutputConnection,
 };
 
 /// The outputs there are now, the default one first.
-fn find_devices() -> Vec<Device> {
+fn find_devices(_: Option<&DeviceId>) -> Vec<Device> {
     let others = Device::outputs().unwrap_or_default();
     Device::default_output().into_iter().chain(others).collect()
 }
@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(event) = connection.next_event() {
             match event {
                 ConnectionEvent::Opened(device) => println!("playing on {}", device.name),
-                ConnectionEvent::Lost(error) => println!("no sound: {error}"),
+                ConnectionEvent::Lost { error, .. } => println!("no sound: {error}"),
                 other => println!("{other:?}"),
             }
         }
