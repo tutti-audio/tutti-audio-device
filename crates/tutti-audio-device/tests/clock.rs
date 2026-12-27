@@ -1,5 +1,6 @@
 //! The frames and times that a connection's clock gives, on test devices.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -9,8 +10,8 @@ use tutti_audio_device::tutti_graph::{
 };
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
-    ConnectionConfig, ConnectionEvent, GraphOutput, InputConnection, OutputClock, OutputConnection,
-    TestDevice,
+    ConnectionConfig, ConnectionError, ConnectionEvent, GraphOutput, InputConnection, OutputClock,
+    OutputConnection, TestDevice,
 };
 use tutti_rt_lock::Mutex;
 
@@ -85,6 +86,37 @@ fn frames(duration: Duration) -> Samples {
     Samples::new((duration.as_secs_f64() * 48_000.0).round() as usize)
 }
 
+/// Runs `test` until it has run without much real time passing, and returns what it returned then.
+///
+/// The clock of a test device stands still, while the real one goes on. A clock reads both, so what
+/// it says about two moments only holds together if little time passed between the two questions.
+fn in_no_time<T>(mut test: impl FnMut() -> T) -> T {
+    for _ in 0..10_000 {
+        let started = Instant::now();
+        let result = test();
+        if started.elapsed() < Duration::from_micros(500) {
+            return result;
+        }
+        thread::yield_now();
+    }
+    panic!("the computer is too busy to tell");
+}
+
+/// The frames that the events say nobody heard.
+fn unheard(events: &[ConnectionEvent]) -> Range<Frame> {
+    let mut ranges = events.iter().filter_map(|event| match event {
+        ConnectionEvent::Lost { unheard, .. } => Some(unheard.clone()),
+        _ => None,
+    });
+    let range = ranges.next().expect("no loss");
+    assert_eq!(ranges.next(), None);
+    range
+}
+
+fn frame_range(start: u64, end: u64) -> Range<Frame> {
+    Frame::new(start)..Frame::new(end)
+}
+
 #[test]
 fn the_heard_frame_is_behind_by_the_latency() {
     let a = TestDevice::new("a").with_latency(Duration::from_millis(100));
@@ -123,27 +155,17 @@ fn what_was_on_its_way_to_a_lost_device_was_not_heard() {
     let mut app = App::start(&[&a]);
     render(&a, 50);
     let clock = app.clock();
-    assert_eq!(clock.unheard(), None);
-    let heard = clock.heard();
     *app.devices.lock() = vec![b.clone()];
     a.unplug();
     // Not noticed yet: the sound does not jump over what nobody hears.
     assert!(clock.heard() < Frame::new(20_000));
-    app.connection.poll(app.now).unwrap();
-    let event = app.connection.next_event();
-    assert!(matches!(event, Some(ConnectionEvent::Lost(_))), "{event:?}");
-    let unheard = clock.unheard().unwrap();
-    assert_eq!(unheard.end, Frame::new(24_000));
-    assert!(
-        unheard.start >= heard && unheard.start < Frame::new(20_000),
-        "{unheard:?}"
-    );
+    // The last 100 ms of what was rendered were still on their way.
+    let events = app.poll(Duration::ZERO);
+    assert_eq!(unheard(&events), frame_range(19_200, 24_000));
     // Without a device all that is rendered is over with.
     assert_eq!(clock.heard(), Frame::new(24_000));
     // The next device goes on from there, and the clock does not go back while it starts.
     app.poll(PERIOD);
-    assert_eq!(clock.unheard(), None);
-    assert_eq!(clock.heard(), Frame::new(24_000));
     render(&b, 5);
     assert_eq!(clock.heard(), Frame::new(24_000));
     render(&b, 20);
@@ -151,14 +173,66 @@ fn what_was_on_its_way_to_a_lost_device_was_not_heard() {
 }
 
 #[test]
-fn a_device_that_is_closed_on_purpose_leaves_nothing_unheard() {
+fn a_loss_that_is_noticed_late_loses_the_same() {
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(20));
+    let mut app = App::start(&[&a]);
+    render(&a, 50);
+    a.unplug();
+    a.advance(Duration::from_secs(1));
+    let events = app.poll(Duration::from_secs(1));
+    assert_eq!(unheard(&events), frame_range(23_040, 24_000));
+}
+
+#[test]
+fn a_device_that_stalls_loses_what_was_on_its_way() {
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(20));
+    let mut app = App::start(&[&a]);
+    render(&a, 50);
+    // The poll that sees the last callback.
+    app.poll(PERIOD);
+    a.advance(Duration::from_secs(3));
+    let events = app.poll(Duration::from_secs(3));
+    let is_stall = |event: &ConnectionEvent| {
+        matches!(
+            event,
+            ConnectionEvent::Lost {
+                error: ConnectionError::Stalled,
+                ..
+            }
+        )
+    };
+    assert!(events.iter().any(is_stall), "{events:?}");
+    assert_eq!(unheard(&events), frame_range(23_040, 24_000));
+}
+
+#[test]
+fn a_device_loses_nothing_that_it_did_not_play() {
+    let latency = Duration::from_millis(100);
+    let a = TestDevice::new("a").with_latency(latency);
+    let b = TestDevice::new("b").with_latency(latency);
+    let mut app = App::start(&[&a]);
+    render(&a, 50);
+    *app.devices.lock() = vec![b.clone()];
+    a.unplug();
+    app.poll(Duration::ZERO);
+    app.poll(PERIOD);
+    // Gone after one buffer, while less than its latency has been rendered for it.
+    render(&b, 1);
+    b.unplug();
+    let events = app.poll(PERIOD);
+    assert_eq!(unheard(&events), frame_range(24_000, 24_480));
+}
+
+#[test]
+fn a_device_that_is_closed_on_purpose_loses_nothing() {
     let a = TestDevice::new("a").with_latency(Duration::from_millis(100));
     let mut app = App::start(&[&a]);
     render(&a, 50);
     app.connection.reopen(app.now);
     render(&a, 2);
-    app.poll(PERIOD);
-    assert_eq!(app.clock().unheard(), None);
+    let events = app.poll(PERIOD);
+    let is_loss = |event: &ConnectionEvent| matches!(event, ConnectionEvent::Lost { .. });
+    assert!(!events.iter().any(is_loss), "{events:?}");
 }
 
 #[test]
@@ -167,25 +241,76 @@ fn input_is_played_soon_and_at_even_distances() {
     let app = App::start(&[&a]);
     render(&a, 50);
     let clock = app.clock();
-    let mut timing = clock.input_timing();
-    let now = Instant::now();
-    let ago = |ms| now - Duration::from_millis(ms);
-    let first = timing.frame(ago(8), Samples::ZERO).unwrap();
-    let second = timing.frame(ago(5), Samples::ZERO).unwrap();
-    let third = timing.frame(ago(2), Samples::ZERO).unwrap();
+    let (first, second, third) = in_no_time(|| {
+        let mut timing = clock.input_timing();
+        let now = Instant::now();
+        let mut ago = |ms| {
+            let at = now - Duration::from_millis(ms);
+            timing.frame(at, Samples::ZERO).unwrap()
+        };
+        (ago(8), ago(5), ago(2))
+    });
     let earliest = clock.earliest_frame(Samples::ZERO);
     assert!(first >= earliest, "{first:?} before {earliest:?}");
     // Soon: within a callback or 10 ms.
     assert!(third <= earliest + frames(PERIOD), "{third:?}");
-    // The delay can grow by the little time between the calls, and no more.
     for (one, next) in [(first, second), (second, third)] {
-        let distance = next.saturating_samples_since(one);
-        let expected = frames(Duration::from_millis(3));
-        let most = expected + frames(Duration::from_millis(1));
-        // A frame of rounding.
-        let least = expected.saturating_sub(Samples::new(1));
-        assert!((least..=most).contains(&distance), "{distance:?}");
+        let distance = next.saturating_samples_since(one).get();
+        let expected = frames(Duration::from_millis(3)).get();
+        // The time between the calls, and a frame of rounding.
+        assert!(distance.abs_diff(expected) <= 25, "{distance}");
     }
+}
+
+#[test]
+fn a_new_device_starts_the_delay_again() {
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(200));
+    let b = TestDevice::new("b").with_latency(Duration::from_millis(10));
+    let mut app = App::start(&[&a]);
+    render(&a, 50);
+    let clock = app.clock();
+    let mut timing = clock.input_timing();
+    let press = Instant::now() - Duration::from_millis(5);
+    let _ = timing.frame(press, Samples::ZERO).unwrap();
+    *app.devices.lock() = vec![b.clone()];
+    a.unplug();
+    app.poll(Duration::ZERO);
+    app.poll(PERIOD);
+    render(&b, 50);
+    // What comes in now takes no time to arrive, so it is played as soon as anything can be.
+    let (frame, earliest) = in_no_time(|| {
+        let frame = timing.frame(Instant::now(), Samples::ZERO).unwrap();
+        (frame, clock.earliest_frame(Samples::ZERO))
+    });
+    let soon = earliest + frames(Duration::from_millis(1));
+    assert!(frame <= soon, "{frame:?} after {earliest:?}");
+}
+
+#[test]
+fn a_shorter_latency_shortens_the_delay() {
+    let a = TestDevice::new("a");
+    let mut app = App::start(&[&a]);
+    render(&a, 50);
+    let late = ConnectionConfig::new().latency_offset(Seconds::new(0.2));
+    app.connection.set_config(late, app.now);
+    render(&a, 50);
+    let mut timing = app.clock().input_timing();
+    let press = Instant::now() - Duration::from_millis(5);
+    let _ = timing.frame(press, Samples::ZERO).unwrap();
+    app.connection.set_config(ConnectionConfig::new(), app.now);
+    render(&a, 50);
+    // Two presses 3 ms apart are still 3 ms apart, not both at the latest frame there is.
+    let (first, second) = in_no_time(|| {
+        let mut timing = timing.clone();
+        let now = Instant::now();
+        let mut ago = |ms| {
+            let at = now - Duration::from_millis(ms);
+            timing.frame(at, Samples::ZERO).unwrap()
+        };
+        (ago(8), ago(5))
+    });
+    let distance = second.saturating_samples_since(first).get();
+    assert!((120..=170).contains(&distance), "{distance}");
 }
 
 #[test]
@@ -332,7 +457,8 @@ fn a_recording_is_behind_what_was_heard_by_both_latencies() {
         move |_| [found.clone()],
     );
     let found = microphone.clone();
-    let mut input = InputConnection::new(parts.writer, parts.config, move |_| [found.clone()]);
+    let config = ConnectionConfig::new();
+    let mut input = InputConnection::new(parts.writer, max_block, config, move |_| [found.clone()]);
     let now = Instant::now();
     for _ in 0..4 {
         let _ = output.poll(now);
@@ -348,4 +474,88 @@ fn a_recording_is_behind_what_was_heard_by_both_latencies() {
     let delay = input_clock.delay_behind(&output_clock).unwrap().get();
     // The two latencies are 2,400 frames, and the inlet holds its target of 1,920.
     assert!((3_800..=5_300).contains(&delay), "{delay}");
+}
+
+#[test]
+fn what_is_sent_together_goes_by_one_reading_of_the_device() {
+    let a = TestDevice::new("a").with_latency(Duration::from_millis(100));
+    let app = App::start(&[&a]);
+    render(&a, 50);
+    let clock = app.clock();
+    let (first, second) = in_no_time(|| {
+        let mut timing = clock.output_timing();
+        let first = timing.instant(Frame::new(24_000)).unwrap();
+        // The device is read anew for the second otherwise, and says something else by now.
+        a.advance(Duration::from_millis(10));
+        (first, timing.instant(Frame::new(24_240)).unwrap())
+    });
+    let expected = Duration::from_micros(4_999)..=Duration::from_micros(5_001);
+    assert!(expected.contains(&(second - first)), "{:?}", second - first);
+}
+
+/// Devices with all kinds of latency come and go, stall and are changed, at random but the same on
+/// each run. Whatever happens, a clock does not go back and does not say more was heard than was
+/// rendered.
+#[test]
+fn no_clock_goes_back_whatever_happens() {
+    let mut random = 1_u32;
+    let mut random_below = |count: u32| {
+        // Numerical Recipes' generator. Its high bits are the better ones.
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (random >> 16) % count
+    };
+    for run in 0..40 {
+        let devices = [0, 20, 300].map(|latency| {
+            TestDevice::new(format!("{latency} ms")).with_latency(Duration::from_millis(latency))
+        });
+        let mut app = App::start(&[&devices[0]]);
+        let clock = app.clock();
+        let mut input = clock.input_timing();
+        let mut output = clock.output_timing();
+        let (mut rendered, mut heard) = (Frame::ZERO, Frame::ZERO);
+        let (mut played, mut sent) = (Frame::ZERO, None);
+        for step in 0..40 {
+            let at = format!("run {run}, step {step}");
+            let device = &devices[random_below(3) as usize];
+            match random_below(8) {
+                0 => device.unplug(),
+                1 => device.plug_in(),
+                2 => *app.devices.lock() = vec![device.clone()],
+                3 => device.advance(Duration::from_millis(u64::from(random_below(3_000)))),
+                4 => {
+                    let offset = f64::from(random_below(200)) / 1000.0 - 0.1;
+                    let config = ConnectionConfig::new().latency_offset(Seconds::new(offset));
+                    app.connection.set_config(config, app.now);
+                }
+                _ => {
+                    for device in &devices {
+                        for _ in 0..random_below(20) {
+                            let _ = device.render(CALLBACK);
+                        }
+                    }
+                }
+            }
+            let time = Duration::from_millis(u64::from(random_below(2_500)));
+            for event in app.poll(time) {
+                if let ConnectionEvent::Lost { unheard, .. } = event {
+                    assert!(unheard.start <= unheard.end, "{at}: {unheard:?}");
+                    assert!(unheard.end <= clock.rendered(), "{at}: {unheard:?}");
+                }
+            }
+            assert!(clock.rendered() >= rendered, "{at}");
+            rendered = clock.rendered();
+            assert!(clock.heard() >= heard, "{at}");
+            heard = clock.heard();
+            assert!(heard <= rendered, "{at}: {heard:?} of {rendered:?}");
+            let press = Instant::now() - Duration::from_millis(u64::from(random_below(30)));
+            if let Some(frame) = input.frame(press, Samples::ZERO) {
+                assert!(frame >= played, "{at}");
+                played = frame;
+            }
+            if let Some(time) = output.instant(heard) {
+                assert!(sent.is_none_or(|sent| time >= sent), "{at}");
+                sent = Some(time);
+            }
+        }
+    }
 }

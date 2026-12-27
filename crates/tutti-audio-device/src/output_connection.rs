@@ -1,6 +1,6 @@
 //! A graph that plays on whichever device there is.
 
-use crate::clock::{OutputStream, ReadOutput, heard_now};
+use crate::clock::{OutputStream, ReadOutput};
 use crate::connection::{
     self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult,
 };
@@ -10,9 +10,10 @@ use crate::{
     StopError, StreamConfig,
 };
 use core::fmt;
+use core::ops::Range;
 use std::sync::Arc;
 use tutti_buffers::{ChannelCount, ChannelMap};
-use tutti_graph::{Float, NodeKey, Renderer, Seconds};
+use tutti_graph::{Float, Frame, NodeKey, Renderer, Samples, Seconds};
 use web_time::Instant;
 
 /// An output of a graph that an [`OutputConnection`] can play.
@@ -84,6 +85,11 @@ impl GraphOutput {
 /// The function is called every two seconds, and when a device is lost or is to be tried again.
 /// The [chosen](ConnectionConfig::device) device goes before the others, and
 /// [without a fallback](ConnectionConfig::without_fallback) the others are left out.
+///
+/// The function gets the id of the chosen device when that one is to be looked up: not while it
+/// runs, and while it is missing less and less often, after 2, 4, 8 and so on up to every 60
+/// seconds. So a device that costs much to look for, such as one of another audio system, can be
+/// left out of what the function lists by itself.
 ///
 /// * If a device does not open, for example because another program uses it, the next one plays. It
 ///   is not tried again while that one plays, since each try interrupts the sound, but when it was
@@ -171,7 +177,7 @@ impl<F: Float> OutputConnection<F> {
     ///     while let Some(event) = connection.next_event() {
     ///         match event {
     ///             ConnectionEvent::Opened(device) => println!("playing on {}", device.name),
-    ///             ConnectionEvent::Lost(error) => println!("no sound: {error}"),
+    ///             ConnectionEvent::Lost { error, .. } => println!("no sound: {error}"),
     ///             _ => {}
     ///         }
     ///     }
@@ -275,12 +281,13 @@ fn open_output<F: Float + rubato::Sample>(
     config: &ConnectionConfig,
 ) -> OpenResult<Output<F>> {
     let graph_rate = renderer.config().sample_rate();
+    let max_block = Samples::new(renderer.config().max_block().get());
     let settings = device
         .output_config(Some(graph_rate))
         .map_err(ConnectionError::from)
         .and_then(|mut stream_config| {
             config.check_sample_rate(&stream_config, graph_rate)?;
-            config.set_buffer_size(&mut stream_config, graph_rate);
+            config.set_buffer_size(&mut stream_config, graph_rate, max_block);
             let routing = choose_routing(graph_outputs, config, &mut stream_config)?;
             Ok((stream_config, routing))
         });
@@ -306,7 +313,12 @@ fn choose_routing(
     config: &ConnectionConfig,
     stream_config: &mut StreamConfig,
 ) -> Result<Routing, ConnectionError> {
-    let routing = if let Some(chosen) = &config.channels {
+    let graph_channels = graph_outputs
+        .first()
+        .map_or(ChannelCount::from_count(0), |output| {
+            output.channels.channels()
+        });
+    let routing = if let Some(chosen) = config.check_channels(graph_channels)? {
         connection::ensure_channels(stream_config, chosen);
         let output = graph_outputs
             .iter()
@@ -324,11 +336,7 @@ fn choose_routing(
             device: chosen.map_or(stream_config.channels.channels(), |chosen| {
                 connection::to_channel_count(chosen)
             }),
-            graph: graph_outputs
-                .first()
-                .map_or(ChannelCount::from_count(0), |output| {
-                    output.channels.channels()
-                }),
+            graph: graph_channels,
         }
     })
 }
@@ -376,8 +384,8 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::set_latency_offset(self, offset);
     }
 
-    fn heard_frame(&self) -> u64 {
-        heard_now(&self.status())
+    fn unheard(&self) -> Range<Frame> {
+        self.status().on_its_way()
     }
 
     fn resume_frame(renderer: &Renderer<F>) -> u64 {

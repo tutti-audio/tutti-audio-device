@@ -3,7 +3,6 @@
 use crate::OutputStatus;
 use crate::connection::SharedStream;
 use core::fmt;
-use core::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tutti_graph::{Frame, Samples, Seconds};
@@ -25,8 +24,8 @@ pub(crate) trait ReadOutput: Send + Sync {
     fn read_status(&self) -> Result<OutputStatus, u64>;
     /// The frame heard now, which never goes back.
     fn read_heard(&self) -> u64;
-    /// The frames that the device lost last did not play.
-    fn read_unheard(&self) -> Option<Range<u64>>;
+    /// The status of the device that is open, and the number of its stream.
+    fn read_stream(&self) -> Option<(u64, OutputStatus)>;
 }
 
 impl<S> ReadOutput for Mutex<SharedStream<S>>
@@ -53,8 +52,10 @@ where
         shared_stream.heard
     }
 
-    fn read_unheard(&self) -> Option<Range<u64>> {
-        self.lock().unheard.clone()
+    fn read_stream(&self) -> Option<(u64, OutputStatus)> {
+        let shared_stream = self.lock();
+        let status = shared_stream.stream.as_ref().map(S::read_status)?;
+        Some((shared_stream.stream_number, status))
     }
 }
 
@@ -131,36 +132,10 @@ impl OutputClock {
     /// the first frame of the first device is heard, it is that frame.
     ///
     /// After a device is lost, some frames before it were never heard: see
-    /// [`unheard`](Self::unheard).
+    /// [`ConnectionEvent::Lost`](crate::ConnectionEvent::Lost).
     #[must_use]
     pub fn heard(&self) -> Frame {
         Frame::new(self.0.read_heard())
-    }
-
-    /// Returns the frames that were rendered for a device that was lost and that nobody heard, or
-    /// `None` if there are none.
-    ///
-    /// They were on their way to the speaker when the device went. The sound does not come back
-    /// to them. It is `None` again once another device is opened, so read it after
-    /// [`ConnectionEvent::Lost`](crate::ConnectionEvent::Lost), before the next
-    /// [`poll`](crate::OutputConnection::poll).
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use tutti_audio_device::OutputClock;
-    /// use tutti_audio_device::tutti_graph::Frame;
-    ///
-    /// /// Whether `frame` came to somebody's ear, asked after a device was lost.
-    /// fn was_heard(clock: &OutputClock, frame: Frame) -> bool {
-    ///     let is_dropped = clock.unheard().is_some_and(|unheard| unheard.contains(&frame));
-    ///     frame < clock.heard() && !is_dropped
-    /// }
-    /// ```
-    #[must_use]
-    pub fn unheard(&self) -> Option<Range<Frame>> {
-        let unheard = self.0.read_unheard()?;
-        Some(Frame::new(unheard.start)..Frame::new(unheard.end))
     }
 
     /// Returns the first frame at which a change sent now can still take effect. See
@@ -198,6 +173,7 @@ impl OutputClock {
         InputTiming {
             clock: self.clone(),
             delay: Samples::ZERO,
+            stream_number: 0,
             last_frame: Frame::ZERO,
         }
     }
@@ -227,11 +203,13 @@ impl fmt::Debug for OutputClock {
 
 /// Says at which frame of a graph to play what came in at a time, such as a key that was pressed.
 ///
-/// What came in is played a little later than it came, soon and at even distances: two keys that
-/// were pressed 3 ms apart are played 3 ms apart, however late each got here. The delay grows with
-/// how long input takes to arrive, up to one callback of the device (or 10 ms, if that is more).
-/// Something that took longer was stuck, and does not delay what comes after it. While the device
-/// stalls, nothing is put further ahead than that either.
+/// What came in is played a little later than it came, soon and at even distances. The delay grows
+/// with how long input takes to arrive, up to one callback of the device (or 10 ms, if that is
+/// more). Once it has grown to that, two keys that were pressed 3 ms apart are played 3 ms apart,
+/// however late each got here. Until then, one that got here later than all before it is played
+/// that much further from them. Something that took longer than the limit was stuck, and does not
+/// delay what comes after it. While the device stalls, nothing is put further ahead than that
+/// either. The delay starts again with each device that is opened.
 ///
 /// One `InputTiming` is for one stream of input, such as one keyboard, or all that goes into one
 /// queue. The frames it returns never go back, so they can be pushed into a queue that wants them
@@ -258,6 +236,8 @@ impl fmt::Debug for OutputClock {
 pub struct InputTiming {
     clock: OutputClock,
     delay: Samples,
+    /// The stream that `delay` was worked out for.
+    stream_number: u64,
     last_frame: Frame,
 }
 
@@ -269,7 +249,12 @@ impl InputTiming {
     /// from how old `at` is now.
     #[must_use]
     pub fn frame(&mut self, at: Instant, graph_latency: Samples) -> Option<Frame> {
-        let status = self.clock.status()?;
+        let (stream_number, status) = self.clock.0.read_stream()?;
+        if self.stream_number != stream_number {
+            // Another device has another latency.
+            self.stream_number = stream_number;
+            self.delay = Samples::ZERO;
+        }
         let earliest = status.earliest_frame(graph_latency);
         let heard = status.frame_at(Instant::now());
         let frame = match heard.zip(status.frame_at(at)).zip(status.sample_rate()) {

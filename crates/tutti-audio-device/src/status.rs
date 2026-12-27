@@ -1,6 +1,7 @@
 //! What a callback has counted, read from the control side as one reading.
 
 use bytemuck::{Pod, Zeroable};
+use core::ops::Range;
 use std::cell::Cell;
 use std::time::Duration;
 use tutti_graph::{Frame, SampleRate, Samples, Seconds};
@@ -151,6 +152,21 @@ impl OutputStatus {
                 .saturating_add(graph_latency.get() as u64)
                 .saturating_add(self.max_callback.get() as u64),
         )
+    }
+
+    /// The frames on their way to the speaker as of the newest callback, up to what is rendered:
+    /// those that nobody hears if the device is lost then. They are as many as its latency holds.
+    ///
+    /// It does not ask what time it is, so it says the same however late the loss is noticed.
+    pub(crate) fn on_its_way(&self) -> Range<Frame> {
+        let end = self.rendered.get();
+        let latency = self.latency.unwrap_or_default().as_secs_f64();
+        let count = self
+            .sample_rate()
+            .map_or(0, |rate| (latency * rate.get()).round() as u64);
+        // What came before this stream was not played by it.
+        let start = end.saturating_sub(count).max(self.start_frame.get());
+        Frame::new(start.min(end))..self.rendered
     }
 
     /// The graph's sample rate, once a callback has said when its frames are heard.

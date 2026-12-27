@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         while let Some(event) = connection.next_event() {
             match event {
                 ConnectionEvent::Opened(device) => println!("playing on {}", device.name),
-                ConnectionEvent::Lost(error) => println!("no sound: {error}"),
+                ConnectionEvent::Lost { error, .. } => println!("no sound: {error}"),
                 other => println!("{other:?}"),
             }
         }

@@ -218,11 +218,7 @@ fn an_inlet_has_the_channels_that_are_chosen() {
         }
         let parts = config.input_inlet::<f32>(max_block, SampleRate::HZ_48000);
         assert_eq!(parts.writer.map().channels().count(), expected);
-        assert_eq!(parts.config, config.buffer_size(max_block));
     }
-    let config = ConnectionConfig::new().buffer_size(Samples::new(64));
-    let parts = config.input_inlet::<f32>(max_block, SampleRate::HZ_48000);
-    assert_eq!(parts.config, config);
 }
 
 #[cfg(feature = "serde")]
@@ -243,4 +239,15 @@ fn a_configuration_is_saved_and_read_back() {
     // What an older version did not save is as by default.
     let read: ConnectionConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(read, ConnectionConfig::new());
+}
+
+#[test]
+fn an_empty_list_of_channels_is_none() {
+    let none = ConnectionConfig::new();
+    assert_eq!(ConnectionConfig::new().channels([]), none);
+    #[cfg(feature = "serde")]
+    assert_eq!(
+        serde_json::from_str::<ConnectionConfig>(r#"{"channels": []}"#).unwrap(),
+        none
+    );
 }

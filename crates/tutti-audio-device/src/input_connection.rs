@@ -35,15 +35,18 @@ use web_time::Instant;
 ///
 /// ```no_run
 /// use std::thread;
+/// use tutti_audio_device::tutti_graph::Samples;
 /// use tutti_audio_device::tutti_nodes_inlet::InletWriter;
 /// use tutti_audio_device::web_time::Instant;
 /// use tutti_audio_device::{ConnectionConfig, DeviceId, InputConnection, InputDevice};
 ///
 /// fn record<D: InputDevice + 'static>(
 ///     writer: InletWriter<f32>,
+///     max_block: Samples,
 ///     devices: impl FnMut(Option<&DeviceId>) -> Vec<D> + Send + 'static,
 /// ) {
-///     let mut connection = InputConnection::new(writer, ConnectionConfig::new(), devices);
+///     let config = ConnectionConfig::new();
+///     let mut connection = InputConnection::new(writer, max_block, config, devices);
 ///     while let Some(next) = connection.poll(Instant::now()) {
 ///         while let Some(event) = connection.next_event() {
 ///             println!("{event:?}");
@@ -60,11 +63,16 @@ pub struct InputConnection<F: Float> {
 impl<F: Float + rubato::Sample> InputConnection<F> {
     /// Creates a connection that opens its first device at the first [`poll`](Self::poll).
     ///
+    /// `max_block` is the largest number of frames that the graph of the inlet renders at once
+    /// (its `max_block`). A device is asked for that many at a time without a
+    /// [buffer size](ConnectionConfig::buffer_size).
+    ///
     /// `find_devices` is called on the thread that polls, which it may block. A search that panics
     /// finds no device.
     #[must_use]
     pub fn new<D, I>(
         writer: InletWriter<F>,
+        max_block: Samples,
         config: ConnectionConfig,
         mut find_devices: impl FnMut(Option<&DeviceId>) -> I + Send + 'static,
     ) -> Self
@@ -77,7 +85,7 @@ impl<F: Float + rubato::Sample> InputConnection<F> {
                 id: device.input_id(),
                 name: device.to_string(),
                 open_stream: Box::new(move |writer, config: &ConnectionConfig| {
-                    open_input(&device, writer, config)
+                    open_input(&device, writer, config, max_block)
                 }),
             };
             find_devices(chosen)
@@ -189,6 +197,7 @@ fn open_input<F: Float + rubato::Sample>(
     device: &impl InputDevice,
     writer: InletWriter<F>,
     config: &ConnectionConfig,
+    max_block: Samples,
 ) -> OpenResult<Input<F>> {
     let graph_rate = writer.sample_rate();
     let inlet_channels = writer.map().channels();
@@ -197,12 +206,12 @@ fn open_input<F: Float + rubato::Sample>(
         .map_err(ConnectionError::from)
         .and_then(|mut stream_config| {
             config.check_sample_rate(&stream_config, graph_rate)?;
-            config.set_buffer_size(&mut stream_config, graph_rate);
+            config.set_buffer_size(&mut stream_config, graph_rate, max_block);
             let device_channel_count = stream_config.channels.channels();
-            let channels = match &config.channels {
+            let channels = match config.check_channels(inlet_channels)? {
                 Some(chosen) => {
                     connection::ensure_channels(&mut stream_config, chosen);
-                    chosen.clone()
+                    chosen.to_vec()
                 }
                 None if device_channel_count.count() == 1 => vec![0; inlet_channels.count()],
                 None => (0..u16::from(device_channel_count.min(inlet_channels))).collect(),
@@ -274,7 +283,7 @@ impl<F: Float> DeviceStream for Input<F> {
     }
 }
 
-/// The inlet of a graph that an [`InputConnection`] records into, with sizes that fit its
+/// The inlet of a graph that an [`InputConnection`] records into, with sizes that fit a
 /// configuration. It comes from [`ConnectionConfig::input_inlet`].
 #[non_exhaustive]
 pub struct InputInlet<F: Float + rubato::Sample> {
@@ -284,15 +293,11 @@ pub struct InputInlet<F: Float + rubato::Sample> {
     pub writer: InletWriter<F>,
     /// What the node counts.
     pub readings: FollowReadings,
-    /// The configuration to give [`InputConnection::new`], with a buffer size.
-    pub config: ConnectionConfig,
 }
 
 impl<F: Float + rubato::Sample> fmt::Debug for InputInlet<F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("InputInlet")
-            .field("config", &self.config)
-            .finish_non_exhaustive()
+        f.debug_struct("InputInlet").finish_non_exhaustive()
     }
 }
 
@@ -300,9 +305,11 @@ impl ConnectionConfig {
     /// Creates the inlet for an input with this configuration, in a graph that renders at most
     /// `max_block` frames at once at `sample_rate`.
     ///
-    /// The inlet is mono, or has as many channels as [`channels`](Self::channels) chooses. It
-    /// holds enough to ride out the difference between the two clocks and the bursts of the
-    /// device. Without a [buffer size](Self::buffer_size), the device is asked for `max_block`.
+    /// The inlet is mono, or has as many channels as [`channels`](Self::channels) chooses, so
+    /// without them it records the first channel of the device. A list that no device can have
+    /// gives a mono inlet, and no device is opened with it. The inlet holds enough to ride out the
+    /// difference between the two clocks and the bursts of the device, whose
+    /// [buffer size](Self::buffer_size) is taken to be `max_block` if none is set.
     ///
     /// # Examples
     ///
@@ -326,7 +333,10 @@ impl ConnectionConfig {
         // has a second in a buffer, but saved settings can say anything.
         let second = Seconds::new(1.0).to_samples_ceil(sample_rate);
         let target = (buffer_size.min(second) + max_block) * 2;
-        let channels = match self.channels.as_deref().map(connection::to_channel_count) {
+        let chosen = self.channels.as_deref();
+        // A list that no device can have is refused when one is opened.
+        let chosen = chosen.filter(|chosen| connection::can_be_chosen(chosen));
+        let channels = match chosen.map(connection::to_channel_count) {
             None => ChannelMap::MONO,
             Some(count) if count.count() == 1 => ChannelMap::MONO,
             Some(count) if count.count() == 2 => ChannelMap::STEREO,
@@ -338,7 +348,6 @@ impl ConnectionConfig {
             inlet,
             writer,
             readings,
-            config: self.clone().buffer_size(buffer_size),
         }
     }
 }
@@ -419,9 +428,9 @@ impl InputClock {
     /// Returns how much later the inlet plays a moment than the speakers of `output` do, which is
     /// how far a recording of it has to move back to line up with what was heard.
     ///
-    /// It is measured on the newest moment that the inlet has played, within the last second.
-    /// Returns `None` until there is one, and if either clock has no device or no times. The
-    /// reasons of [`graph_frame_at`](Self::graph_frame_at) apply.
+    /// It is measured on the newest moment that the device has brought, within the last second of
+    /// what `output` rendered. Returns `None` until there is one, and if either clock has no device
+    /// or no times. The reasons of [`graph_frame_at`](Self::graph_frame_at) apply.
     ///
     /// # Examples
     ///
@@ -443,9 +452,7 @@ impl InputClock {
         (0..100).find_map(|steps| {
             let heard = Frame::new(output.rendered.get().checked_sub(step * steps)?);
             let recorded = input.graph_frame_at(output.heard_at(heard)?, position)?;
-            // A frame that is not played yet is a guess.
-            let is_played = recorded < position.output;
-            is_played.then(|| recorded.checked_samples_since(heard))?
+            recorded.checked_samples_since(heard)
         })
     }
 }
