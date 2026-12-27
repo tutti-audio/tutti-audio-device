@@ -294,10 +294,6 @@ pub(crate) fn ensure_channels(stream_config: &mut StreamConfig, chosen_channels:
 /// [`OutputConnection::next_event`](crate::OutputConnection::next_event) has an example.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "there are a few in an hour, and a box would be in the way of matching"
-)]
 pub enum ConnectionEvent {
     /// A device was opened, and starts at the next poll.
     ///
@@ -360,10 +356,6 @@ pub struct ListedDevice {
 /// Where a connection is, from [`OutputConnection::state`](crate::OutputConnection::state).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a state is read now and then, and a box would be in the way of matching"
-)]
 pub enum ConnectionState {
     /// No device runs yet: the first is being opened, or another after the last was closed for it.
     Opening,
@@ -869,7 +861,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         };
         let (heard, rendered) = (stream.heard_frame(), stream.next_frame());
         let heard = heard.max(shared_stream.heard);
-        shared_stream.unheard = (heard < rendered).then(|| heard..rendered);
+        shared_stream.unheard = (heard < rendered).then_some(heard..rendered);
     }
 
     /// Closes the device, and keeps what it played or recorded with.
