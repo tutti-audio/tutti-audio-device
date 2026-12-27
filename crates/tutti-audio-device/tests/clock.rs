@@ -199,8 +199,10 @@ fn input_that_was_stuck_delays_no_other() {
     let earliest = clock.earliest_frame(Samples::ZERO);
     let stuck = timing.frame(now - Duration::from_secs(1), Samples::ZERO);
     assert_eq!(stuck, Some(earliest));
+    // It is played as soon as it can be, not as late after it came as the stuck one.
     let fresh = timing.frame(now, Samples::ZERO).unwrap();
-    assert!(fresh <= earliest + frames(PERIOD), "{fresh:?}");
+    let soon = earliest + frames(Duration::from_millis(2));
+    assert!(fresh <= soon, "{fresh:?} after {earliest:?}");
 }
 
 #[test]
