@@ -44,6 +44,12 @@ const MAX_CHANNELS: u16 = 1024;
 ///
 /// The default suits most programs. Which devices there are to open is a function apart from this.
 ///
+/// The fields can be read and changed, and the functions of the same names make one in one
+/// expression. With the `serde` feature it can be saved; a field that is missing gets its default.
+///
+/// Two are equal if they open a device in the same way: an empty list of channels is none, and a
+/// latency offset that is infinite or not a number is zero.
+///
 /// # Examples
 ///
 /// The outputs 3 and 4 of an audio interface, with a short delay:
@@ -55,18 +61,39 @@ const MAX_CHANNELS: u16 = 1024;
 /// let config = ConnectionConfig::new()
 ///     .channels([2, 3])
 ///     .buffer_size(Samples::new(128));
+/// assert_eq!(config.channels, Some(vec![2, 3]));
 /// ```
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+#[non_exhaustive]
 pub struct ConnectionConfig {
-    pub(crate) device: Option<DeviceId>,
-    pub(crate) has_fallback: bool,
-    pub(crate) buffer_size: Option<Samples>,
+    /// The device to open, or `None` for the first one of the search.
+    pub device: Option<DeviceId>,
+    /// Whether another device is opened while the chosen one is missing or does not open.
+    pub has_fallback: bool,
+    /// How many frames the device asks for at once, at the sample rate of the graph, or `None` for
+    /// the graph's `max_block`.
+    pub buffer_size: Option<Samples>,
+    /// The channels of the device that are used, counted from 0, or `None` to leave it to the
+    /// connection. An empty list is as `None`.
     #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_channels"))]
-    pub(crate) channels: Option<Vec<u16>>,
-    pub(crate) latency_offset: Seconds,
-    pub(crate) is_sample_rate_exact: bool,
+    pub channels: Option<Vec<u16>>,
+    /// What to add to the delay that the device states. One that is infinite or not a number
+    /// corrects nothing.
+    #[cfg_attr(feature = "serde", serde(serialize_with = "serialize_offset"))]
+    pub latency_offset: Seconds,
+    /// Whether a device is refused that does not have the sample rate of the graph.
+    pub is_sample_rate_exact: bool,
+}
+
+impl PartialEq for ConnectionConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.has_fallback == other.has_fallback
+            && self.is_same_stream(other)
+            && self.correction() == other.correction()
+    }
 }
 
 impl ConnectionConfig {
@@ -119,7 +146,7 @@ impl ConnectionConfig {
     /// Returns whether a stream that is open with this configuration serves `other` too.
     fn is_same_stream(&self, other: &Self) -> bool {
         self.buffer_size == other.buffer_size
-            && self.channels == other.channels
+            && self.chosen_channels() == other.chosen_channels()
             && self.is_sample_rate_exact == other.is_sample_rate_exact
     }
 
@@ -155,7 +182,7 @@ impl ConnectionConfig {
         &self,
         graph: ChannelCount,
     ) -> Result<Option<&[u16]>, ConnectionError> {
-        let Some(chosen) = self.channels.as_deref() else {
+        let Some(chosen) = self.chosen_channels() else {
             return Ok(None);
         };
         if can_be_chosen(chosen) {
@@ -173,12 +200,20 @@ impl ConnectionConfig {
     /// or not a number corrects nothing.
     #[must_use]
     pub const fn latency_offset(mut self, offset: Seconds) -> Self {
-        self.latency_offset = if offset.get().is_finite() {
-            offset
-        } else {
-            Seconds::new(0.0)
-        };
+        self.latency_offset = offset;
         self
+    }
+
+    /// Returns the chosen channels, if the list has any.
+    pub(crate) fn chosen_channels(&self) -> Option<&[u16]> {
+        self.channels
+            .as_deref()
+            .filter(|channels| !channels.is_empty())
+    }
+
+    /// Returns what the latency offset corrects.
+    pub(crate) const fn correction(&self) -> Seconds {
+        to_correction(self.latency_offset)
     }
 
     /// Refuses a device that does not have the sample rate of the graph, instead of converting the
@@ -226,6 +261,24 @@ impl Default for ConnectionConfig {
 /// Returns the list to keep, which is none for an empty one.
 fn to_chosen_channels(channels: Vec<u16>) -> Option<Vec<u16>> {
     (!channels.is_empty()).then_some(channels)
+}
+
+/// Returns `offset`, or zero for one that is infinite or not a number.
+const fn to_correction(offset: Seconds) -> Seconds {
+    if offset.get().is_finite() {
+        offset
+    } else {
+        Seconds::new(0.0)
+    }
+}
+
+/// Saves what the offset corrects, as some formats cannot say the other numbers.
+#[cfg(feature = "serde")]
+fn serialize_offset<S: serde::Serializer>(
+    offset: &Seconds,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&to_correction(*offset), serializer)
 }
 
 /// Returns whether a device could have these channels.
@@ -679,7 +732,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
-        let offset = config.latency_offset;
+        let offset = config.correction();
         let old_config = std::mem::replace(&mut self.config, config);
         if let Some(stream) = &mut self.shared_stream.lock().stream {
             stream.set_latency_offset(offset);
@@ -1380,7 +1433,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         };
         match open_stream(graph_end, &self.config) {
             Ok((mut stream, config)) => {
-                stream.set_latency_offset(self.config.latency_offset);
+                stream.set_latency_offset(self.config.correction());
                 {
                     let mut shared_stream = self.shared_stream.lock();
                     shared_stream.stream = Some(stream);

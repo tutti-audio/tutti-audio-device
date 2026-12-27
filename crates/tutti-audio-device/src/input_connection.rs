@@ -333,7 +333,7 @@ impl ConnectionConfig {
         // has a second in a buffer, but saved settings can say anything.
         let second = Seconds::new(1.0).to_samples_ceil(sample_rate);
         let target = (buffer_size.min(second) + max_block) * 2;
-        let chosen = self.channels.as_deref();
+        let chosen = self.chosen_channels();
         // A list that no device can have is refused when one is opened.
         let chosen = chosen.filter(|chosen| connection::can_be_chosen(chosen));
         let channels = match chosen.map(connection::to_channel_count) {
