@@ -169,7 +169,7 @@ fn a_fallback_stops_when_it_is_forbidden() {
     app.run(SECOND);
     let lost = app.connection.state();
     assert!(matches!(lost, ConnectionState::Lost(_)), "{lost:?}");
-    assert_eq!(a.opened_output(), None);
+    assert_eq!(a.opened_output_config(), None);
     app.set_config(chosen(&b));
     app.run(SECOND);
     assert_eq!(app.running(), ("a".into(), true));

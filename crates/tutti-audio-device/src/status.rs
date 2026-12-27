@@ -345,10 +345,9 @@ impl InputStatus {
     /// Returns the number the inlet uses for device frame `frame`.
     ///
     /// An inlet counts the frames it has accepted, which is what the `input` field of an
-    /// [`InletPosition`](tutti_nodes_inlet::InletPosition) means. That count includes frames its
-    /// writer accepted before this stream opened and leaves out dropped ones, so it differs from
-    /// the device's numbering. Use this to find where in the graph's output a recorded moment ended
-    /// up.
+    /// [`InletPosition`] means. That count includes frames its writer accepted before this stream
+    /// opened and leaves out dropped ones, so it differs from the device's numbering. Use this to
+    /// find where in the graph's output a recorded moment ended up.
     ///
     /// Returns `None` for a frame whose callback has not ended. It also returns `None` for a frame
     /// in or before the newest callback that dropped frames, because this reading cannot tell its

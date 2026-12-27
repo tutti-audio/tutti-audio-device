@@ -21,7 +21,7 @@ const MAX_LOOKUP_DELAY: Duration = Duration::from_secs(60);
 /// Between two looks at how the device does.
 const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 /// Between two looks at whether the sound has faded out.
-const FADE_INTERVAL: Duration = Duration::from_millis(2);
+const FADE_CHECK_INTERVAL: Duration = Duration::from_millis(2);
 /// How long to wait for the sound to fade out, on a device that may have stopped asking.
 const FADE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a device may ask for nothing.
@@ -32,9 +32,9 @@ const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 /// How often in a row a device that works is lost and still interrupts another one to be tried
 /// again.
-const MAX_LOSSES: u32 = 3;
+const MAX_INTERRUPTING_LOSSES: u32 = 3;
 /// The most events that wait to be read before notices are left out.
-const MAX_EVENTS: usize = 64;
+const MAX_PENDING_EVENTS: usize = 64;
 /// No device has as many channels. Saved settings that name one are refused, so that they do not
 /// reserve a buffer for each.
 const MAX_CHANNELS: u16 = 1024;
@@ -102,7 +102,7 @@ impl PartialEq for ConnectionConfig {
             && *has_fallback == other.has_fallback
             && *buffer_size == other.buffer_size
             && self.chosen_channels() == other.chosen_channels()
-            && self.correction() == other.correction()
+            && self.latency_correction() == other.latency_correction()
             && *is_sample_rate_exact == other.is_sample_rate_exact
     }
 }
@@ -223,8 +223,8 @@ impl ConnectionConfig {
     }
 
     /// Returns what the latency offset corrects.
-    pub(crate) const fn correction(&self) -> Seconds {
-        to_correction(self.latency_offset)
+    pub(crate) const fn latency_correction(&self) -> Seconds {
+        to_latency_correction(self.latency_offset)
     }
 
     /// Refuses a device that does not have the sample rate of the graph, instead of converting the
@@ -275,7 +275,7 @@ fn to_chosen_channels(channels: Vec<u16>) -> Option<Vec<u16>> {
 }
 
 /// Returns `offset`, or zero for one that is infinite or not a number.
-const fn to_correction(offset: Seconds) -> Seconds {
+const fn to_latency_correction(offset: Seconds) -> Seconds {
     if offset.get().is_finite() {
         offset
     } else {
@@ -289,7 +289,7 @@ fn serialize_offset<S: serde::Serializer>(
     offset: &Seconds,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(&to_correction(*offset), serializer)
+    serde::Serialize::serialize(&to_latency_correction(*offset), serializer)
 }
 
 /// Returns whether a device could have these channels.
@@ -439,7 +439,7 @@ pub enum ConnectionEvent {
         ///
         /// It is empty, and at the frame the sound goes on from, if no device that played was
         /// lost. For an input it is always empty.
-        unheard: Range<Frame>,
+        unheard_frames: Range<Frame>,
     },
     /// The device runs, but something changed or went wrong. See [`Event::Notice`].
     Notice(DeviceError),
@@ -448,7 +448,7 @@ pub enum ConnectionEvent {
         /// Why it is over.
         error: ConnectionError,
         /// As for [`Lost`](Self::Lost), if a device that played was lost with it.
-        unheard: Range<Frame>,
+        unheard_frames: Range<Frame>,
     },
 }
 
@@ -545,12 +545,12 @@ pub(crate) trait DeviceStream: Send + Sized {
     fn callback_count(&self) -> u64;
     fn is_waiting_for_user(&self) -> bool;
     /// Asks for the stream that waits for the user.
-    fn ask_again(&self) -> Result<(), DeviceError>;
+    fn ask_to_play_again(&self) -> Result<(), DeviceError>;
     fn fade_out(&self);
     fn is_silent(&self) -> bool;
     fn set_latency_offset(&mut self, offset: Seconds);
     /// The frames that nobody heard if the device is lost now.
-    fn unheard(&self) -> Range<Frame> {
+    fn unheard_frames(&self) -> Range<Frame> {
         let next_frame = Frame::new(self.next_frame());
         next_frame..next_frame
     }
@@ -601,7 +601,7 @@ pub(crate) struct SharedStream<S> {
     /// The frame to go on with, while there is no stream.
     pub(crate) next_frame: u64,
     /// The highest frame that a clock has said was heard.
-    pub(crate) heard: u64,
+    pub(crate) highest_heard_frame: u64,
     /// How many streams there have been, to tell one from the next.
     pub(crate) stream_number: u64,
 }
@@ -615,7 +615,7 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     Some(stream)
 }
 
-enum Phase<G> {
+enum DevicePhase<G> {
     /// No device. There is always something to open one with.
     Closed(G),
     /// A device that does not run yet.
@@ -636,12 +636,12 @@ enum Phase<G> {
 pub(crate) struct DeviceConnection<S: DeviceStream> {
     // The stream goes with the last clock, so it is taken out when this is dropped.
     shared_stream: Arc<Mutex<SharedStream<S>>>,
-    phase: Phase<S::GraphEnd>,
+    phase: DevicePhase<S::GraphEnd>,
     config: ConnectionConfig,
     find_devices: FindDevicesFn<S>,
     pending_events: VecDeque<ConnectionEvent>,
     /// When to look for devices next. `None` is now.
-    next_search: Option<Instant>,
+    next_search_at: Option<Instant>,
     /// The device that is or was open last.
     current_device: Option<DeviceIdentity>,
     failed_devices: Vec<FailedDevice>,
@@ -649,20 +649,20 @@ pub(crate) struct DeviceConnection<S: DeviceStream> {
     reported_loss: Option<ConnectionError>,
     is_end_reported: bool,
     /// What a device that was lost did not play, if the connection ended with it.
-    ended_unheard: Option<Range<Frame>>,
+    unheard_frames_at_end: Option<Range<Frame>>,
     /// When to look the chosen device up again, while it is missing or does not open. `None` is
     /// at the next search.
-    next_lookup: Option<Instant>,
+    next_lookup_at: Option<Instant>,
     /// The wait after the next time that it is missing or does not open.
     lookup_delay: Duration,
     /// Whether the chosen device was among those of the last search that did not ask for it.
-    is_chosen_listed_unasked: bool,
+    was_chosen_listed_without_lookup: bool,
     /// Whether the chosen device is there, as far as is known, but the last search did not ask for
     /// it.
-    is_chosen_hidden: bool,
+    is_chosen_assumed_present: bool,
     /// The devices beside the chosen one that searches without a lookup have found since the
     /// chosen one was last found or lost. `None` before the first of them.
-    seen_devices: Option<Vec<ListedDevice>>,
+    other_devices_seen: Option<Vec<ListedDevice>>,
     /// What the last search found, or `None` before the first one.
     listed_devices: Option<Vec<ListedDevice>>,
 }
@@ -677,24 +677,24 @@ impl<S: DeviceStream> DeviceConnection<S> {
             shared_stream: Arc::new(Mutex::new(SharedStream {
                 stream: None,
                 next_frame: S::resume_frame(&graph_end),
-                heard: 0,
+                highest_heard_frame: 0,
                 stream_number: 0,
             })),
-            phase: Phase::Closed(graph_end),
+            phase: DevicePhase::Closed(graph_end),
             config,
             find_devices,
             pending_events: VecDeque::new(),
-            next_search: None,
+            next_search_at: None,
             current_device: None,
             failed_devices: Vec::new(),
             reported_loss: None,
             is_end_reported: false,
-            ended_unheard: None,
-            next_lookup: None,
+            unheard_frames_at_end: None,
+            next_lookup_at: None,
             lookup_delay: SEARCH_INTERVAL,
-            is_chosen_listed_unasked: false,
-            is_chosen_hidden: false,
-            seen_devices: None,
+            was_chosen_listed_without_lookup: false,
+            is_chosen_assumed_present: false,
+            other_devices_seen: None,
             listed_devices: None,
         }
     }
@@ -709,21 +709,21 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     pub(crate) const fn device(&self) -> Option<&OpenDevice> {
         match &self.phase {
-            Phase::Opened(device) | Phase::Running { device, .. } => Some(device),
-            Phase::Closed(_) | Phase::Ended(_) => None,
+            DevicePhase::Opened(device) | DevicePhase::Running { device, .. } => Some(device),
+            DevicePhase::Closed(_) | DevicePhase::Ended(_) => None,
         }
     }
 
     pub(crate) fn state(&self) -> ConnectionState {
         match &self.phase {
-            Phase::Running {
+            DevicePhase::Running {
                 device,
                 is_waiting: true,
                 ..
             } => ConnectionState::WaitingForUser(device.clone()),
-            Phase::Running { device, .. } => ConnectionState::Running(device.clone()),
-            Phase::Ended(error) => ConnectionState::Ended((*error).into()),
-            Phase::Closed(_) | Phase::Opened(_) => match &self.reported_loss {
+            DevicePhase::Running { device, .. } => ConnectionState::Running(device.clone()),
+            DevicePhase::Ended(error) => ConnectionState::Ended((*error).into()),
+            DevicePhase::Closed(_) | DevicePhase::Opened(_) => match &self.reported_loss {
                 Some(error) => ConnectionState::Lost(error.clone()),
                 None => ConnectionState::Opening,
             },
@@ -743,7 +743,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) fn set_config(&mut self, config: ConnectionConfig, now: Instant) {
-        let offset = config.correction();
+        let offset = config.latency_correction();
         let old_config = std::mem::replace(&mut self.config, config);
         if let Some(stream) = &mut self.shared_stream.lock().stream {
             stream.set_latency_offset(offset);
@@ -757,12 +757,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
         // A device that fades out is opened again with the new configuration, which reports it.
         let is_fading = matches!(
             self.phase,
-            Phase::Running {
+            DevicePhase::Running {
                 fade_deadline: Some(_),
                 ..
             }
         );
-        if let Phase::Opened(device) | Phase::Running { device, .. } = &mut self.phase {
+        if let DevicePhase::Opened(device) | DevicePhase::Running { device, .. } = &mut self.phase {
             let is_fallback = self.config.is_fallback(device.id.as_ref());
             is_report_changed = device.is_fallback != is_fallback;
             device.is_fallback = is_fallback;
@@ -777,7 +777,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             return;
         }
         // The app may have set them because the chosen device is there now, so also equal ones.
-        self.start_lookup_over(now);
+        self.restart_lookup(now);
         if is_report_changed && !is_fading {
             self.report_running();
         }
@@ -786,28 +786,28 @@ impl<S: DeviceStream> DeviceConnection<S> {
     /// Looks for the best device again at the next poll, also among those that failed.
     pub(crate) fn reopen(&mut self, now: Instant) {
         self.failed_devices.clear();
-        self.next_search = None;
-        self.forget_lookup();
-        self.is_chosen_listed_unasked = false;
-        self.is_chosen_hidden = false;
-        self.seen_devices = None;
+        self.next_search_at = None;
+        self.reset_lookup_delay();
+        self.was_chosen_listed_without_lookup = false;
+        self.is_chosen_assumed_present = false;
+        self.other_devices_seen = None;
         match &self.phase {
-            Phase::Running { .. } => self.begin_fade_out(now),
-            Phase::Opened(_) => self.close_device(),
-            Phase::Closed(_) | Phase::Ended(_) => {}
+            DevicePhase::Running { .. } => self.begin_fade_out(now),
+            DevicePhase::Opened(_) => self.close_device(),
+            DevicePhase::Closed(_) | DevicePhase::Ended(_) => {}
         }
     }
 
     /// Looks the chosen device up at the next search, however long it has been missing.
-    fn forget_lookup(&mut self) {
-        self.next_lookup = None;
+    fn reset_lookup_delay(&mut self) {
+        self.next_lookup_at = None;
         self.lookup_delay = SEARCH_INTERVAL;
     }
 
     /// Looks the chosen device up, and tries it if nothing else plays, at the next poll.
-    fn start_lookup_over(&mut self, now: Instant) {
-        self.forget_lookup();
-        self.next_search = None;
+    fn restart_lookup(&mut self, now: Instant) {
+        self.reset_lookup_delay();
+        self.next_search_at = None;
         let chosen = self.config.device.as_ref();
         for failed in &mut self.failed_devices {
             if chosen.is_some() && failed.identity.id.as_ref() == chosen {
@@ -818,39 +818,45 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Waits longer before the chosen device is looked up again, once for each lookup.
     fn delay_lookup(&mut self, now: Instant) {
-        if self.next_lookup.is_none_or(|time| time <= now) {
-            self.next_lookup = Some(now + self.lookup_delay);
+        if self.next_lookup_at.is_none_or(|time| time <= now) {
+            self.next_lookup_at = Some(now + self.lookup_delay);
             self.lookup_delay = self.lookup_delay.saturating_mul(2).min(MAX_LOOKUP_DELAY);
         }
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Instant> {
-        if matches!(self.phase, Phase::Opened(_) | Phase::Running { .. }) {
+        if matches!(
+            self.phase,
+            DevicePhase::Opened(_) | DevicePhase::Running { .. }
+        ) {
             if let Some(error) = self.check_for_loss(now) {
                 self.handle_loss(error, now);
             } else if let Some(next) = self.advance_stream(now) {
                 return Some(next);
             }
-            if matches!(self.phase, Phase::Closed(_)) {
+            if matches!(self.phase, DevicePhase::Closed(_)) {
                 // Opening the next one can take long, so what happened to this one is told first.
                 return Some(now);
             }
         }
-        if matches!(self.phase, Phase::Closed(_)) {
-            return Some(self.find_and_open(now));
+        if matches!(self.phase, DevicePhase::Closed(_)) {
+            return Some(self.find_and_open_device(now));
         }
-        if let Phase::Ended(error) = &self.phase {
+        if let DevicePhase::Ended(error) = &self.phase {
             if self.is_end_reported {
                 return None;
             }
             // The next call returns `None`, so that a loop that ends there reads this first.
             self.is_end_reported = true;
             let error = (*error).into();
-            let unheard = self
-                .ended_unheard
+            let unheard_frames = self
+                .unheard_frames_at_end
                 .take()
-                .unwrap_or_else(|| self.nothing_unheard());
-            let event = ConnectionEvent::Ended { error, unheard };
+                .unwrap_or_else(|| self.empty_unheard_range());
+            let event = ConnectionEvent::Ended {
+                error,
+                unheard_frames,
+            };
             self.pending_events.push_back(event);
         }
         Some(now)
@@ -860,11 +866,11 @@ impl<S: DeviceStream> DeviceConnection<S> {
     /// `None` if the stream was closed.
     fn advance_stream(&mut self, now: Instant) -> Option<Instant> {
         match &self.phase {
-            Phase::Opened(_) => {
+            DevicePhase::Opened(_) => {
                 self.start_device(now);
-                self.device().map(|_| now + FADE_INTERVAL)
+                self.device().map(|_| now + FADE_CHECK_INTERVAL)
             }
-            Phase::Running {
+            DevicePhase::Running {
                 fade_deadline: Some(fade_deadline),
                 ..
             } => {
@@ -875,12 +881,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     .as_ref()
                     .is_none_or(S::is_silent);
                 if !is_silent && now < *fade_deadline {
-                    return Some(now + FADE_INTERVAL);
+                    return Some(now + FADE_CHECK_INTERVAL);
                 }
                 self.close_device();
                 None
             }
-            Phase::Running { started_at, .. } => {
+            DevicePhase::Running { started_at, .. } => {
                 if now.saturating_duration_since(*started_at) >= MAX_RETRY_DELAY {
                     self.clear_failures();
                 } else if self.has_responded() {
@@ -891,31 +897,31 @@ impl<S: DeviceStream> DeviceConnection<S> {
                         failed.is_unresponsive = false;
                     }
                 }
-                if self.next_search.is_none_or(|time| time <= now) {
-                    self.next_search = Some(now + SEARCH_INTERVAL);
+                if self.next_search_at.is_none_or(|time| time <= now) {
+                    self.next_search_at = Some(now + SEARCH_INTERVAL);
                     if self.should_switch_device(now) {
                         self.begin_fade_out(now);
-                        self.next_search = None;
-                        return Some(now + FADE_INTERVAL);
+                        self.next_search_at = None;
+                        return Some(now + FADE_CHECK_INTERVAL);
                     }
                 }
-                let search_at = self.next_search.unwrap_or(now);
+                let search_at = self.next_search_at.unwrap_or(now);
                 Some(search_at.min(now + CHECK_INTERVAL))
             }
-            Phase::Closed(_) | Phase::Ended(_) => None,
+            DevicePhase::Closed(_) | DevicePhase::Ended(_) => None,
         }
     }
 
     /// Starts the device that is open.
     fn start_device(&mut self, now: Instant) {
-        let Phase::Opened(device) = &self.phase else {
+        let DevicePhase::Opened(device) = &self.phase else {
             return;
         };
         let device = device.clone();
         let stream = take_stream(&self.shared_stream);
         let Some(stream) = stream else {
             // A backend panicked while it started, and the stream went with it.
-            self.phase = Phase::Ended(StopError::NotReturned);
+            self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
         };
         let play_result = stream.play();
@@ -926,10 +932,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     self.record_failure(device, now);
                 }
                 self.close_device();
-                let unheard = self.nothing_unheard();
-                self.report_loss(error.into(), unheard);
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(error.into(), unheard_frames);
                 // For the next one.
-                self.next_search = None;
+                self.next_search_at = None;
             }
             Ok(()) => {
                 let is_waiting = self.is_waiting_for_user();
@@ -938,7 +944,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 let buffer_duration = buffer_duration / device.config.sample_rate.get();
                 let buffer_duration =
                     Duration::try_from_secs_f64(buffer_duration).unwrap_or_default();
-                self.phase = Phase::Running {
+                self.phase = DevicePhase::Running {
                     device,
                     started_at: now,
                     stall_timer: StallTimer::new(
@@ -954,7 +960,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Says that the device runs, or that it waits for the user.
     fn report_running(&mut self) {
-        let Phase::Running {
+        let DevicePhase::Running {
             device, is_waiting, ..
         } = &self.phase
         else {
@@ -970,7 +976,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Fades the sound out, to close the device after it.
     fn begin_fade_out(&mut self, now: Instant) {
-        if let Phase::Running { fade_deadline, .. } = &mut self.phase
+        if let DevicePhase::Running { fade_deadline, .. } = &mut self.phase
             && fade_deadline.is_none()
         {
             *fade_deadline = Some(now + FADE_TIMEOUT);
@@ -988,7 +994,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let mut loss = None;
         let is_waiting_for_user = stream.is_waiting_for_user();
         let mut has_changed = false;
-        if let Phase::Running {
+        if let DevicePhase::Running {
             stall_timer,
             fade_deadline,
             is_waiting,
@@ -997,7 +1003,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         {
             if is_waiting_for_user {
                 // The timer starts at its first poll, after this.
-                if let Err(error) = stream.ask_again() {
+                if let Err(error) = stream.ask_to_play_again() {
                     loss = Some(error.into());
                 }
             } else if stall_timer.poll(stream.callback_count(), now) && fade_deadline.is_none() {
@@ -1017,7 +1023,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             match event {
                 Event::Lost(error) => loss = Some(error.into()),
                 Event::Panicked => loss = Some(ConnectionError::Panicked),
-                Event::Notice(error) if self.pending_events.len() < MAX_EVENTS => {
+                Event::Notice(error) if self.pending_events.len() < MAX_PENDING_EVENTS => {
                     self.pending_events
                         .push_back(ConnectionEvent::Notice(error));
                 }
@@ -1033,7 +1039,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Closes a device that is gone.
     fn handle_loss(&mut self, error: ConnectionError, now: Instant) {
-        if let Phase::Running { started_at, .. } = &self.phase
+        if let DevicePhase::Running { started_at, .. } = &self.phase
             && now.saturating_duration_since(*started_at) >= MAX_RETRY_DELAY
         {
             self.clear_failures();
@@ -1042,7 +1048,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             return;
         };
         if self.config.device.is_some() && device.id == self.config.device {
-            self.seen_devices = None;
+            self.other_devices_seen = None;
         }
         if self.has_responded() {
             self.record_loss(device, now);
@@ -1053,25 +1059,30 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 failed.can_interrupt = false;
             }
         }
-        self.next_search = None;
+        self.next_search_at = None;
         let has_worked = self.has_responded();
-        let unheard = self.shared_stream.lock().stream.as_ref().map(S::unheard);
-        let unheard = unheard.unwrap_or_else(|| self.nothing_unheard());
+        let unheard_frames = self
+            .shared_stream
+            .lock()
+            .stream
+            .as_ref()
+            .map(S::unheard_frames);
+        let unheard_frames = unheard_frames.unwrap_or_else(|| self.empty_unheard_range());
         // A device that worked is gone, so the chosen one may be back, or is it, and is opened at
         // once.
         if has_worked {
-            self.forget_lookup();
+            self.reset_lookup_delay();
         }
         self.close_device();
-        if matches!(self.phase, Phase::Ended(_)) {
-            self.ended_unheard = Some(unheard);
+        if matches!(self.phase, DevicePhase::Ended(_)) {
+            self.unheard_frames_at_end = Some(unheard_frames);
         } else {
-            self.report_loss(error, unheard);
+            self.report_loss(error, unheard_frames);
         }
     }
 
     /// An empty range at the frame the sound goes on from.
-    fn nothing_unheard(&self) -> Range<Frame> {
+    fn empty_unheard_range(&self) -> Range<Frame> {
         let next_frame = Frame::new(self.shared_stream.lock().next_frame);
         next_frame..next_frame
     }
@@ -1080,24 +1091,24 @@ impl<S: DeviceStream> DeviceConnection<S> {
     fn close_device(&mut self) {
         let Some(stream) = take_stream(&self.shared_stream) else {
             // A backend panicked while it closed, and the stream went with it.
-            self.phase = Phase::Ended(StopError::NotReturned);
+            self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
         };
         match stream.stop() {
             Ok(graph_end) => {
                 self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-                self.phase = Phase::Closed(graph_end);
+                self.phase = DevicePhase::Closed(graph_end);
             }
-            Err(error) => self.phase = Phase::Ended(error),
+            Err(error) => self.phase = DevicePhase::Ended(error),
         }
     }
 
-    fn report_loss(&mut self, error: ConnectionError, unheard: Range<Frame>) {
-        let is_ended = matches!(self.phase, Phase::Ended(_));
+    fn report_loss(&mut self, error: ConnectionError, unheard_frames: Range<Frame>) {
+        let is_ended = matches!(self.phase, DevicePhase::Ended(_));
         if !is_ended && self.reported_loss.as_ref() != Some(&error) {
             self.pending_events.push_back(ConnectionEvent::Lost {
                 error: error.clone(),
-                unheard,
+                unheard_frames,
             });
             self.reported_loss = Some(error);
         }
@@ -1111,7 +1122,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .stream
             .as_ref()
             .map(S::callback_count);
-        matches!(self.phase, Phase::Running { .. }) && callback_count > Some(0)
+        matches!(self.phase, DevicePhase::Running { .. }) && callback_count > Some(0)
     }
 
     /// Notes that a device was lost after it worked.
@@ -1127,7 +1138,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.record_failure(device, now)
         };
         failed.loss_count = loss_count.saturating_add(1);
-        failed.can_interrupt = failed.loss_count <= MAX_LOSSES;
+        failed.can_interrupt = failed.loss_count <= MAX_INTERRUPTING_LOSSES;
     }
 
     /// Notes that a device did not open or did nothing, and returns what is known of it.
@@ -1182,7 +1193,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         // often for one that stays missing.
         let is_chosen_open =
             chosen.is_some() && self.device().is_some_and(|open| !open.is_fallback);
-        let is_looked_up = !is_chosen_open && self.next_lookup.is_none_or(|time| time <= now);
+        let is_looked_up = !is_chosen_open && self.next_lookup_at.is_none_or(|time| time <= now);
         let chosen = chosen.filter(|_| is_looked_up);
         let find_devices = &mut self.find_devices;
         // A search that panics finds nothing. The panic's message says what it was.
@@ -1197,8 +1208,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             let index = same_named.count();
             devices.push((DeviceIdentity { id, name, index }, open_stream));
         }
-        let kept = self.note_lookup(&devices, is_looked_up, now);
-        self.note_listed(&devices, kept);
+        let kept = self.update_lookup(&devices, is_looked_up, now);
+        self.store_listed_devices(&devices, kept);
         if self.config.device.is_some() {
             // The chosen one before the others, which are out without a fallback.
             let chosen = self.config.device.as_ref();
@@ -1214,9 +1225,9 @@ impl<S: DeviceStream> DeviceConnection<S> {
         // While a device runs, an empty list only says that the system does not list any now.
         if !devices.is_empty() || current.is_none() {
             let chosen = self.config.device.as_ref();
-            let is_chosen_hidden = self.is_chosen_hidden;
+            let is_chosen_assumed_present = self.is_chosen_assumed_present;
             self.failed_devices.retain(|failed| {
-                if is_chosen_hidden && failed.identity.id.as_ref() == chosen {
+                if is_chosen_assumed_present && failed.identity.id.as_ref() == chosen {
                     return true;
                 }
                 let mut listed = devices.iter();
@@ -1230,13 +1241,13 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Says when to look the chosen device up again after a search, and returns it if it is to
     /// stay in the list although this search did not ask for it.
-    fn note_lookup(
+    fn update_lookup(
         &mut self,
         devices: &[(DeviceIdentity, OpenDeviceFn<S>)],
         is_looked_up: bool,
         now: Instant,
     ) -> Option<ListedDevice> {
-        self.is_chosen_hidden = false;
+        self.is_chosen_assumed_present = false;
         let chosen = self.config.device.clone()?;
         let is_chosen = |id: Option<&DeviceId>| id == Some(&chosen);
         let is_found = devices
@@ -1253,15 +1264,15 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     let DeviceIdentity { id, name, .. } = device.clone();
                     ListedDevice { id, name }
                 });
-            if let Some(seen) = &mut self.seen_devices {
+            if let Some(seen) = &mut self.other_devices_seen {
                 // One that only comes and goes, as a program that records, is new once.
                 let new: Vec<_> = others.filter(|device| !seen.contains(device)).collect();
                 if !new.is_empty() {
                     seen.extend(new);
-                    self.start_lookup_over(now);
+                    self.restart_lookup(now);
                 }
             } else {
-                self.seen_devices = Some(others.collect());
+                self.other_devices_seen = Some(others.collect());
             }
         }
 
@@ -1271,8 +1282,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .any(|failed| is_chosen(failed.identity.id.as_ref()));
         // One that was not there is there, and is tried as a new one.
         if is_looked_up && is_found && !is_known_to_fail {
-            self.forget_lookup();
-            self.seen_devices = None;
+            self.reset_lookup_delay();
+            self.other_devices_seen = None;
         }
         let failed = self
             .failed_devices
@@ -1289,18 +1300,19 @@ impl<S: DeviceStream> DeviceConnection<S> {
             return None;
         }
         // One that the search lists by itself is gone when the search does not.
-        let was_listed_unasked = std::mem::replace(&mut self.is_chosen_listed_unasked, is_found);
-        if is_found || was_listed_unasked {
+        let was_listed_without_lookup =
+            std::mem::replace(&mut self.was_chosen_listed_without_lookup, is_found);
+        if is_found || was_listed_without_lookup {
             return None;
         }
         let failed = failed?;
         let DeviceIdentity { id, name, .. } = failed.identity.clone();
-        self.is_chosen_hidden = true;
+        self.is_chosen_assumed_present = true;
         // It cannot be tried before it is looked up.
-        if let Some(next_lookup) = self.next_lookup {
+        if let Some(next_lookup_at) = self.next_lookup_at {
             for failed in &mut self.failed_devices {
                 if failed.identity.id == id {
-                    failed.retry_at = failed.retry_at.max(next_lookup);
+                    failed.retry_at = failed.retry_at.max(next_lookup_at);
                 }
             }
         }
@@ -1308,7 +1320,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     /// Keeps the list of the devices, and says when it has changed.
-    fn note_listed(
+    fn store_listed_devices(
         &mut self,
         devices: &[(DeviceIdentity, OpenDeviceFn<S>)],
         kept: Option<ListedDevice>,
@@ -1332,7 +1344,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         }
         listed.extend(kept);
         let old = self.listed_devices.as_deref();
-        let is_changed = old.is_some_and(|old| !is_same_list(old, &listed));
+        let is_changed = old.is_some_and(|old| !has_same_devices(old, &listed));
         self.listed_devices = Some(listed);
         let event = ConnectionEvent::DevicesChanged;
         if is_changed && !self.pending_events.contains(&event) {
@@ -1370,27 +1382,27 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     /// Opens the best device that opens, if it is time to look, and returns when to look again.
-    fn find_and_open(&mut self, now: Instant) -> Instant {
+    fn find_and_open_device(&mut self, now: Instant) -> Instant {
         let mut retry_times = self.failed_devices.iter().map(|failed| failed.retry_at);
         let is_retry_due = retry_times.any(|time| time <= now);
-        if is_retry_due || self.next_search.is_none_or(|time| time <= now) {
-            self.next_search = Some(now + SEARCH_INTERVAL);
-            if self.try_devices(now) {
+        if is_retry_due || self.next_search_at.is_none_or(|time| time <= now) {
+            self.next_search_at = Some(now + SEARCH_INTERVAL);
+            if self.open_first_available(now) {
                 return now;
             }
         }
         let retry_times = self.failed_devices.iter().map(|failed| failed.retry_at);
-        retry_times.chain(self.next_search).min().unwrap_or(now)
+        retry_times.chain(self.next_search_at).min().unwrap_or(now)
     }
 
     /// Opens the best device that opens, and returns whether one did.
-    fn try_devices(&mut self, now: Instant) -> bool {
+    fn open_first_available(&mut self, now: Instant) -> bool {
         let devices = self.list_devices(now);
         if devices.is_empty() {
             // The reason that the chosen one did not open for stands.
-            if !self.is_chosen_hidden {
-                let unheard = self.nothing_unheard();
-                self.report_loss(ConnectionError::NoDevice, unheard);
+            if !self.is_chosen_assumed_present {
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(ConnectionError::NoDevice, unheard_frames);
             }
             return false;
         }
@@ -1425,8 +1437,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
             // The reason of a better one that waits for its next try still stands.
             let is_best = best_skipped_position.is_none_or(|skipped| position < skipped);
             if is_best || self.reported_loss.is_none() {
-                let unheard = self.nothing_unheard();
-                self.report_loss(error, unheard);
+                let unheard_frames = self.empty_unheard_range();
+                self.report_loss(error, unheard_frames);
             }
         }
         false
@@ -1439,12 +1451,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
         open_stream: OpenDeviceFn<S>,
         better_devices: &[DeviceIdentity],
     ) -> Result<(), ConnectionError> {
-        let Phase::Closed(graph_end) = self.take_phase() else {
+        let DevicePhase::Closed(graph_end) = self.take_phase() else {
             unreachable!("a device is opened while there is none");
         };
         match open_stream(graph_end, &self.config) {
             Ok((mut stream, config)) => {
-                stream.set_latency_offset(self.config.correction());
+                stream.set_latency_offset(self.config.latency_correction());
                 {
                     let mut shared_stream = self.shared_stream.lock();
                     shared_stream.stream = Some(stream);
@@ -1471,45 +1483,45 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     config,
                     is_fallback,
                 };
-                self.phase = Phase::Opened(device.clone());
+                self.phase = DevicePhase::Opened(device.clone());
                 self.pending_events
                     .push_back(ConnectionEvent::Opened(device));
                 Ok(())
             }
             Err(failure) => {
                 let OpenFailure { error, graph_end } = *failure;
-                self.phase = Phase::Closed(graph_end);
+                self.phase = DevicePhase::Closed(graph_end);
                 Err(error)
             }
         }
     }
 
-    fn take_phase(&mut self) -> Phase<S::GraphEnd> {
-        std::mem::replace(&mut self.phase, Phase::Ended(StopError::NotReturned))
+    fn take_phase(&mut self) -> DevicePhase<S::GraphEnd> {
+        std::mem::replace(&mut self.phase, DevicePhase::Ended(StopError::NotReturned))
     }
 
     /// Fades the sound out, closes the device and returns what it played or recorded with.
     pub(crate) fn stop(mut self) -> Result<S::GraphEnd, StopError> {
         if let Some(stream) = take_stream(&self.shared_stream) {
-            if matches!(self.phase, Phase::Running { .. }) {
+            if matches!(self.phase, DevicePhase::Running { .. }) {
                 stream.fade_out();
                 wait_until(|| stream.is_silent() || stream.is_closed());
             }
             let graph_end = stream.stop()?;
             self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-            self.phase = Phase::Closed(graph_end);
+            self.phase = DevicePhase::Closed(graph_end);
         }
         match self.take_phase() {
-            Phase::Closed(graph_end) => Ok(graph_end),
-            Phase::Ended(error) => Err(error),
-            Phase::Opened(_) | Phase::Running { .. } => Err(StopError::NotReturned),
+            DevicePhase::Closed(graph_end) => Ok(graph_end),
+            DevicePhase::Ended(error) => Err(error),
+            DevicePhase::Opened(_) | DevicePhase::Running { .. } => Err(StopError::NotReturned),
         }
     }
 }
 
 /// Whether both lists have the same devices. Systems list them in an order that can change from one
 /// time to the next.
-fn is_same_list(one: &[ListedDevice], other: &[ListedDevice]) -> bool {
+fn has_same_devices(one: &[ListedDevice], other: &[ListedDevice]) -> bool {
     let count = |list: &[ListedDevice], device: &ListedDevice| {
         list.iter().filter(|listed| *listed == device).count()
     };
@@ -1527,7 +1539,7 @@ fn wait_until(condition: impl Fn() -> bool) {
     }
     let deadline = Instant::now() + FADE_TIMEOUT;
     while !condition() && Instant::now() < deadline {
-        std::thread::sleep(FADE_INTERVAL);
+        std::thread::sleep(FADE_CHECK_INTERVAL);
     }
 }
 

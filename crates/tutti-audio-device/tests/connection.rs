@@ -349,7 +349,7 @@ fn the_configuration_decides_how_a_device_is_opened() {
         .channels([2, 3]);
     let mut app = start_app(&[&a], config.clone());
     app.run(ms(10), &[&a]);
-    let open = a.opened_output().unwrap();
+    let open = a.opened_output_config().unwrap();
     // 100 frames of the graph at 48 kHz.
     assert_eq!(open.buffer_size, Some(Samples::new(200)));
     assert_eq!(open.sample_rate, rate);
@@ -396,7 +396,7 @@ fn stop_gives_the_renderer_back() {
     let rendered = clock.rendered();
     let renderer = first.connection.stop().unwrap();
     assert_eq!(Frame::new(renderer.frames_rendered()), rendered);
-    assert!(a.opened_output().is_none() && clock.status().is_none());
+    assert!(a.opened_output_config().is_none() && clock.status().is_none());
 
     // A connection with that renderer goes on from there.
     let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
@@ -515,7 +515,7 @@ fn a_clock_does_not_keep_a_device_open() {
     let rendered = clock.rendered();
     assert!(rendered > Frame::new(0));
     drop(app);
-    assert!(a.opened_output().is_none() && clock.status().is_none());
+    assert!(a.opened_output_config().is_none() && clock.status().is_none());
     assert_eq!(clock.rendered(), rendered, "it does not go back");
 }
 
@@ -552,14 +552,18 @@ fn a_loop_that_ends_with_the_connection_reads_why() {
             last = Some(event);
         }
     }
-    let Some(ConnectionEvent::Ended { error, unheard }) = last else {
+    let Some(ConnectionEvent::Ended {
+        error,
+        unheard_frames,
+    }) = last
+    else {
         panic!("{last:?}");
     };
     assert_eq!(error, ConnectionError::NotClosed);
     // What was on its way to the device goes with it.
     assert!(
-        unheard.start < unheard.end && unheard.end == clock.rendered(),
-        "{unheard:?}"
+        unheard_frames.start < unheard_frames.end && unheard_frames.end == clock.rendered(),
+        "{unheard_frames:?}"
     );
 }
 
@@ -577,7 +581,7 @@ fn a_better_device_that_never_asks_gives_way() {
 #[test]
 fn a_device_that_waits_for_the_user_is_not_given_up() {
     let (a, b) = (device("a"), device("b"));
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     assert!(!app.connection.is_waiting_for_user());
     assert_eq!(app.run(ms(60_000), &[]), ["opened a", "waiting a"]);
@@ -588,7 +592,7 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
     ));
 
     // The click. The next poll starts the sound.
-    a.wait_for_user(false);
+    a.set_waiting_for_user(false);
     assert_eq!(app.run(ms(100), &[]), ["running"]);
     assert!(!app.connection.is_waiting_for_user());
     assert!(matches!(
@@ -605,10 +609,10 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
 #[test]
 fn waiting_for_the_user_does_not_count_towards_a_stall() {
     let a = device("a");
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(10_000), &[]);
-    a.wait_for_user(false);
+    a.set_waiting_for_user(false);
     app.run(ms(1_500), &[]);
     assert_eq!(a.open_count(), 1);
 }
@@ -616,12 +620,12 @@ fn waiting_for_the_user_does_not_count_towards_a_stall() {
 #[test]
 fn a_click_during_the_fade_does_not_bring_the_sound_back() {
     let (a, b) = (device("a"), device("b"));
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(1_000), &[]);
     app.devices.lock().insert(0, b.clone());
     app.connection.reopen(app.now);
-    a.wait_for_user(false);
+    a.set_waiting_for_user(false);
     // Much less than the longest time that a fade may take.
     app.run(ms(100), &[&a, &b]);
     assert_eq!(app.device_name(), Some("b"));
@@ -630,7 +634,7 @@ fn a_click_during_the_fade_does_not_bring_the_sound_back() {
 #[test]
 fn a_device_that_waits_for_the_user_can_be_closed() {
     let (a, b) = (device("a"), device("b"));
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(1_000), &[]);
     app.devices.lock().insert(0, b.clone());
@@ -878,7 +882,7 @@ fn a_change_before_the_device_runs_opens_it_again() {
     let config = ConnectionConfig::new().buffer_size(Samples::new(64));
     app.connection.set_config(config, app.now);
     assert_eq!(app.run(ms(10), &[&a]), ["opened a", "opened a", "running"]);
-    let size = a.opened_output().unwrap().buffer_size;
+    let size = a.opened_output_config().unwrap().buffer_size;
     assert_eq!(size, Some(Samples::new(64)));
 }
 
@@ -1075,7 +1079,7 @@ fn devices_with_one_name_and_no_id_are_two() {
     let devices = [&QuirkyDevice::new(&a), &QuirkyDevice::new(&b)];
     let (mut connection, _graph) = connect_quirky(device_list(&devices), ConnectionConfig::new());
     connection.poll(Instant::now()).unwrap();
-    assert!(b.opened_output().is_some());
+    assert!(b.opened_output_config().is_some());
 }
 
 /// The second becomes the first when that is gone.
@@ -1099,7 +1103,7 @@ fn a_better_device_is_found_after_one_with_the_same_name_is_gone() {
         b.render(4_800);
         c.render(4_800);
     }
-    assert!(c.opened_output().is_some());
+    assert!(c.opened_output_config().is_some());
 }
 
 /// A backend whose stream panics when it starts, in an app that catches that.
@@ -1163,7 +1167,7 @@ fn devices_with_one_name_are_told_apart_by_their_ids() {
         b.render(4_800);
         connection.poll(now + ms(100) * passed).unwrap();
     }
-    assert!(a.opened_output().is_some());
+    assert!(a.opened_output_config().is_some());
 }
 
 #[test]
@@ -1172,7 +1176,7 @@ fn a_stream_gets_the_channels_that_were_chosen() {
     let config = ConnectionConfig::new().channels([2, 3]);
     let (mut connection, _graph) = connect_quirky(device_list(&[&QuirkyDevice::new(&a)]), config);
     connection.poll(Instant::now()).unwrap();
-    let open = a.opened_output().unwrap();
+    let open = a.opened_output_config().unwrap();
     assert_eq!(open.channels.channels().count(), 4);
 }
 
@@ -1559,10 +1563,10 @@ fn a_list_that_changes_unread_is_reported_once() {
 #[test]
 fn the_wait_for_the_user_ends_at_the_poll_that_asks_again() {
     let a = device("a");
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     assert_eq!(app.run(ms(100), &[]), ["opened a", "waiting a"]);
-    a.wait_for_user(false);
+    a.set_waiting_for_user(false);
     let _ = app.connection.poll(app.now);
     let events = std::iter::from_fn(|| app.connection.next_event());
     assert_eq!(events.collect::<Vec<_>>(), [ConnectionEvent::Running]);
@@ -1571,10 +1575,10 @@ fn the_wait_for_the_user_ends_at_the_poll_that_asks_again() {
 #[test]
 fn a_device_that_is_lost_as_the_wait_ends_is_not_said_to_run() {
     let a = device("a");
-    a.wait_for_user(true);
+    a.set_waiting_for_user(true);
     let mut app = start_app(&[&a], ConnectionConfig::new());
     app.run(ms(100), &[]);
-    a.wait_for_user(false);
+    a.set_waiting_for_user(false);
     a.drop_callbacks();
     let _ = app.connection.poll(app.now);
     let events: Vec<_> = std::iter::from_fn(|| app.connection.next_event()).collect();
@@ -1622,9 +1626,9 @@ impl Lookups {
             let chosen = chosen.clone();
             let is_plugged_in = Arc::clone(&is_plugged_in);
             let (asked_at, seconds) = (Arc::clone(&asked_at), Arc::clone(&seconds));
-            move |wanted: Option<&DeviceId>| {
+            move |looked_up_id: Option<&DeviceId>| {
                 let mut devices = others.lock().clone();
-                if wanted == Some(&chosen.id()) {
+                if looked_up_id == Some(&chosen.id()) {
                     asked_at.lock().push(*seconds.lock());
                     if is_plugged_in.load(Relaxed) {
                         devices.push(chosen.clone());
@@ -1741,7 +1745,7 @@ fn a_device_is_asked_for_the_graph_s_largest_block() {
     );
     connection.poll(Instant::now()).unwrap();
     assert_eq!(
-        a.opened_output().unwrap().buffer_size,
+        a.opened_output_config().unwrap().buffer_size,
         Some(Samples::new(256))
     );
 }
@@ -1756,7 +1760,10 @@ fn an_input_is_asked_for_the_largest_block_of_its_graph() {
     let config = ConnectionConfig::new();
     let mut connection = InputConnection::new(writer, max_block, config, move |_| [found.clone()]);
     connection.poll(Instant::now()).unwrap();
-    assert_eq!(a.opened_input().unwrap().buffer_size, Some(max_block));
+    assert_eq!(
+        a.opened_input_config().unwrap().buffer_size,
+        Some(max_block)
+    );
 }
 
 #[test]
@@ -1981,10 +1988,10 @@ fn a_lookup_that_lists_more_does_not_make_it_search_all_the_time() {
         let (a, b) = (a.clone(), b.clone());
         let search_count = Arc::clone(&search_count);
         let lookup_count = Arc::clone(&lookup_count);
-        move |wanted: Option<&DeviceId>| {
+        move |looked_up_id: Option<&DeviceId>| {
             *search_count.lock() += 1;
             // From the second lookup on, it gives one that no other search lists.
-            let looked_up = wanted.and_then(|_| {
+            let looked_up = looked_up_id.and_then(|_| {
                 let mut count = lookup_count.lock();
                 *count += 1;
                 (*count > 1).then(|| other_form.clone())

@@ -48,8 +48,8 @@ where
             // The sound goes on from here, so all before it is over with.
             None => shared_stream.next_frame,
         };
-        shared_stream.heard = shared_stream.heard.max(heard);
-        shared_stream.heard
+        shared_stream.highest_heard_frame = shared_stream.highest_heard_frame.max(heard);
+        shared_stream.highest_heard_frame
     }
 
     fn read_stream(&self) -> Option<(u64, OutputStatus)> {

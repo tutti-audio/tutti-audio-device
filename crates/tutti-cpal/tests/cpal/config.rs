@@ -54,7 +54,7 @@ fn a_device_prefers_its_default() {
 }
 
 #[test]
-fn a_device_plays_at_the_wanted_rate_with_the_channels_and_format_of_its_default() {
+fn a_device_plays_at_the_requested_rate_with_the_channels_and_format_of_its_default() {
     let card = FakeCard::new();
     let supported = vec![
         range(2, 44_100, 48_000, CpalFormat::I16),
@@ -69,15 +69,15 @@ fn a_device_plays_at_the_wanted_rate_with_the_channels_and_format_of_its_default
 }
 
 #[test]
-fn a_device_without_the_wanted_rate_prefers_its_default() {
+fn a_device_without_the_requested_rate_prefers_its_default() {
     let card = FakeCard::new();
     let supported = vec![range(2, 44_100, 44_100, CpalFormat::F32)];
     card.set_configs(default_config(2, 44_100, CpalFormat::F32), supported);
     // The second is not a whole number, and must not count as the 44100 it is cut to.
-    for wanted in [48_000.0, 44_100.5] {
-        let wanted = SampleRate::new(wanted).unwrap();
+    for requested_rate in [48_000.0, 44_100.5] {
+        let requested_rate = SampleRate::new(requested_rate).unwrap();
         assert_eq!(
-            find_chosen_config(&card, Some(wanted)),
+            find_chosen_config(&card, Some(requested_rate)),
             (2, 44_100.0, SampleFormat::F32)
         );
     }
@@ -122,7 +122,7 @@ fn without_a_conversion_for_its_default_a_device_plays_at_a_usual_rate() {
 }
 
 #[test]
-fn the_wanted_rate_matters_more_than_the_format_of_the_default() {
+fn the_requested_rate_matters_more_than_the_format_of_the_default() {
     let card = FakeCard::new();
     let default = default_config(2, 44_100, CpalFormat::F32);
     let mut supported = vec![
@@ -130,9 +130,9 @@ fn the_wanted_rate_matters_more_than_the_format_of_the_default() {
         range(2, 48_000, 48_000, CpalFormat::U8),
     ];
     card.set_configs(default, supported.clone());
-    let wanted = Some(SampleRate::HZ_48000);
+    let requested_rate = Some(SampleRate::HZ_48000);
     assert_eq!(
-        find_chosen_config(&card, wanted),
+        find_chosen_config(&card, requested_rate),
         (2, 48_000.0, SampleFormat::U8)
     );
     // Among the formats at that rate, the one that loses the least and can be converted.
@@ -142,7 +142,7 @@ fn the_wanted_rate_matters_more_than_the_format_of_the_default() {
     );
     card.set_configs(default, supported);
     assert_eq!(
-        find_chosen_config(&card, wanted),
+        find_chosen_config(&card, requested_rate),
         (2, 48_000.0, SampleFormat::I32)
     );
 }
@@ -169,8 +169,8 @@ fn a_device_gets_the_closest_buffer_size_it_has() {
     let card = FakeCard::new();
     let supported = vec![range(2, 48_000, 48_000, CpalFormat::F32)];
     card.set_configs(default_config(2, 48_000, CpalFormat::F32), supported);
-    for (wanted, size) in [(1, 64), (512, 512), (4_096, 1_024)] {
-        let output = open(&card, wanted);
+    for (requested_frames, size) in [(1, 64), (512, 512), (4_096, 1_024)] {
+        let output = open(&card, requested_frames);
         let (opened, _) = card.opened_config().unwrap();
         assert_eq!(opened.buffer_size, BufferSize::Fixed(size));
         drop(output);
@@ -202,13 +202,13 @@ fn a_rate_with_fewer_channels_is_not_chosen() {
     let mono = range(1, 44_100, 44_100, CpalFormat::F32);
     let stereo = range(2, 48_000, 48_000, CpalFormat::F32);
     let six = range(6, 44_100, 44_100, CpalFormat::F32);
-    let wanted = SampleRate::new(44_100.0);
+    let requested_rate = SampleRate::new(44_100.0);
     card.set_configs(
         default_config(2, 48_000, CpalFormat::F32),
         vec![mono, stereo],
     );
     assert_eq!(
-        find_chosen_config(&card, wanted),
+        find_chosen_config(&card, requested_rate),
         (2, 48_000.0, SampleFormat::F32)
     );
     card.set_configs(
@@ -216,7 +216,7 @@ fn a_rate_with_fewer_channels_is_not_chosen() {
         vec![mono, stereo, six],
     );
     assert_eq!(
-        find_chosen_config(&card, wanted),
+        find_chosen_config(&card, requested_rate),
         (6, 44_100.0, SampleFormat::F32)
     );
 }

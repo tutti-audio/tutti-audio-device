@@ -72,7 +72,7 @@ struct DeviceState {
     /// The first is the default.
     sample_rates: Vec<SampleRate>,
     latency: Duration,
-    now: Duration,
+    clock_time: Duration,
     is_unplugged: bool,
     open_error: Option<DeviceErrorKind>,
     play_error: Option<DeviceErrorKind>,
@@ -86,11 +86,11 @@ struct DeviceState {
 #[derive(Clone, Copy)]
 struct OpenStream {
     /// Which stream it is, so that the end of an old one does not close a newer.
-    number: usize,
+    stream_number: usize,
     config: StreamConfig,
     is_playing: bool,
     /// Whether it was to play and may not yet.
-    is_held_back: bool,
+    is_waiting_to_play: bool,
     /// Whether it reported an error after which it does not go on.
     is_lost: bool,
 }
@@ -121,7 +121,7 @@ impl TestDevice {
                 channels: ChannelMap::STEREO,
                 sample_rates: vec![SampleRate::HZ_48000],
                 latency: Duration::ZERO,
-                now: CLOCK_START,
+                clock_time: CLOCK_START,
                 is_unplugged: false,
                 open_error: None,
                 play_error: None,
@@ -180,7 +180,7 @@ impl TestDevice {
         let (stream, called_at, latency) = self.begin_callback(Direction::Output)?;
         let callback = lock(&self.0.output_callback)
             .as_ref()
-            .map(|given| Arc::clone(&given.callback))?;
+            .map(|stream_callback| Arc::clone(&stream_callback.callback))?;
         let mut callback = callback.try_lock().ok()?;
         let mut buffer = vec![0.0; frames * stream.config.channels.channels().count()];
         let heard_at = called_at + latency;
@@ -191,7 +191,7 @@ impl TestDevice {
                 heard_at,
             },
         );
-        self.advance_frames(frames, stream.config.sample_rate);
+        self.advance_clock_by_frames(frames, stream.config.sample_rate);
         Some(buffer)
     }
 
@@ -210,7 +210,7 @@ impl TestDevice {
         assert!(samples.len().is_multiple_of(channels), "whole frames");
         let callback = lock(&self.0.input_callback)
             .as_ref()
-            .map(|given| Arc::clone(&given.callback));
+            .map(|stream_callback| Arc::clone(&stream_callback.callback));
         let Some(callback) = callback else {
             return false;
         };
@@ -218,8 +218,8 @@ impl TestDevice {
             return false;
         };
         // A buffer is handed over once its last frame is there.
-        self.advance_frames(samples.len() / channels, stream.config.sample_rate);
-        let called_at = self.lock_state().now;
+        self.advance_clock_by_frames(samples.len() / channels, stream.config.sample_rate);
+        let called_at = self.lock_state().clock_time;
         // Before the clock's start there is no time.
         let recorded_at = now.checked_sub(latency).unwrap_or(Duration::MAX);
         callback(
@@ -234,7 +234,7 @@ impl TestDevice {
 
     /// Lets `time` pass on the clock of the device, in which it asks for nothing.
     pub fn advance(&self, time: Duration) {
-        self.lock_state().now += time;
+        self.lock_state().clock_time += time;
     }
 
     /// Takes the device away: its streams are lost and none opens, until it is
@@ -265,7 +265,7 @@ impl TestDevice {
     ///
     /// A stream that was to play then starts with the next call of `play`, and one that plays goes
     /// on. A browser also asks for its first buffers before the click, which this device does not.
-    pub fn wait_for_user(&self, is_waiting: bool) {
+    pub fn set_waiting_for_user(&self, is_waiting: bool) {
         self.lock_state().is_waiting_for_user = is_waiting;
     }
 
@@ -283,10 +283,10 @@ impl TestDevice {
         }
         let output = lock(&self.0.output_callback)
             .as_ref()
-            .map(|given| given.reporter.clone());
+            .map(|stream_callback| stream_callback.reporter.clone());
         let input = lock(&self.0.input_callback)
             .as_ref()
-            .map(|given| given.reporter.clone());
+            .map(|stream_callback| stream_callback.reporter.clone());
         for reporter in [output, input].into_iter().flatten() {
             reporter.report_error(DeviceError::new(kind));
         }
@@ -313,13 +313,13 @@ impl TestDevice {
 
     /// Returns the configuration of the output that is open.
     #[must_use]
-    pub fn opened_output(&self) -> Option<StreamConfig> {
+    pub fn opened_output_config(&self) -> Option<StreamConfig> {
         self.lock_state().output_stream.map(|stream| stream.config)
     }
 
     /// Returns the configuration of the input that is open.
     #[must_use]
-    pub fn opened_input(&self) -> Option<StreamConfig> {
+    pub fn opened_input_config(&self) -> Option<StreamConfig> {
         self.lock_state().input_stream.map(|stream| stream.config)
     }
 
@@ -336,23 +336,26 @@ impl TestDevice {
     /// The stream that plays or records, the time and the latency.
     fn begin_callback(&self, direction: Direction) -> Option<(OpenStream, Duration, Duration)> {
         let mut state = self.lock_state();
-        let (now, latency) = (state.now, state.latency);
+        let (now, latency) = (state.clock_time, state.latency);
         let stream = state.find_stream(direction);
         let stream = stream.filter(|stream| stream.is_playing && !stream.is_lost)?;
         Some((*stream, now, latency))
     }
 
-    fn advance_frames(&self, frames: usize, rate: SampleRate) {
+    fn advance_clock_by_frames(&self, frames: usize, rate: SampleRate) {
         self.advance(Duration::from_secs_f64(frames as f64 / rate.get()));
     }
 
-    fn choose_config(&self, wanted: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
+    fn choose_config(
+        &self,
+        requested_rate: Option<SampleRate>,
+    ) -> Result<StreamConfig, DeviceError> {
         let state = self.lock_state();
         if state.is_unplugged {
             return Err(DeviceError::new(DeviceErrorKind::NotAvailable));
         }
         let mut rates = state.sample_rates.iter();
-        let rate = rates.find(|rate| Some(**rate) == wanted);
+        let rate = rates.find(|rate| Some(**rate) == requested_rate);
         Ok(StreamConfig {
             channels: state.channels,
             sample_rate: *rate.unwrap_or(&state.sample_rates[0]),
@@ -381,18 +384,18 @@ impl TestDevice {
             return Err(DeviceError::new(kind));
         }
         state.open_count += 1;
-        let number = state.open_count;
+        let stream_number = state.open_count;
         *state.stream_entry(direction) = Some(OpenStream {
-            number,
+            stream_number,
             config,
             is_playing: false,
-            is_held_back: false,
+            is_waiting_to_play: false,
             is_lost: false,
         });
         Ok(TestStream {
             device: self.clone(),
             direction,
-            number,
+            stream_number,
         })
     }
 }
@@ -482,7 +485,7 @@ impl InputDevice for TestDevice {
 struct TestStream {
     device: TestDevice,
     direction: Direction,
-    number: usize,
+    stream_number: usize,
 }
 
 impl TestStream {
@@ -492,7 +495,8 @@ impl TestStream {
         let is_waiting_for_user = state.is_waiting_for_user;
         let stream = state.find_stream(self.direction);
         // A newer stream took the place of this one, or it is lost.
-        let stream = stream.filter(|stream| stream.number == self.number && !stream.is_lost);
+        let stream =
+            stream.filter(|stream| stream.stream_number == self.stream_number && !stream.is_lost);
         let Some(stream) = stream else {
             return Err(DeviceError::new(DeviceErrorKind::NotAvailable));
         };
@@ -500,7 +504,7 @@ impl TestStream {
             return Err(DeviceError::new(kind));
         }
         let can_play = stream.is_playing || !is_waiting_for_user;
-        stream.is_held_back = is_playing && !can_play;
+        stream.is_waiting_to_play = is_playing && !can_play;
         stream.is_playing = is_playing && can_play;
         Ok(())
     }
@@ -516,13 +520,15 @@ impl Stream for TestStream {
     }
 
     fn now(&self) -> Duration {
-        self.device.lock_state().now
+        self.device.lock_state().clock_time
     }
 
     fn is_waiting_for_user(&self) -> bool {
         let mut state = self.device.lock_state();
         let stream = state.find_stream(self.direction);
-        stream.is_some_and(|stream| stream.number == self.number && stream.is_held_back)
+        stream.is_some_and(|stream| {
+            stream.stream_number == self.stream_number && stream.is_waiting_to_play
+        })
     }
 
     fn buffer_size(&self) -> Option<Samples> {
@@ -535,13 +541,13 @@ impl Drop for TestStream {
     fn drop(&mut self) {
         let mut state = self.device.lock_state();
         let entry = state.stream_entry(self.direction);
-        if entry.is_none_or(|stream| stream.number != self.number) {
+        if entry.is_none_or(|stream| stream.stream_number != self.stream_number) {
             return;
         }
         *entry = None;
-        let is_keeping = state.is_keeping_callbacks;
+        let is_keeping_callbacks = state.is_keeping_callbacks;
         drop(state);
-        if is_keeping {
+        if is_keeping_callbacks {
             return;
         }
         // Dropped outside the locks: it sends the graph back.

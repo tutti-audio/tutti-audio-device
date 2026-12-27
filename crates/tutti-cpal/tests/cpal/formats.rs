@@ -70,11 +70,11 @@ fn a_24_bit_device_gets_the_scaled_values() {
         384,
         640,
     ];
-    let got: Vec<i32> = play_values(SampleFormat::I24, I24::EQUILIBRIUM)
+    let played: Vec<i32> = play_values(SampleFormat::I24, I24::EQUILIBRIUM)
         .into_iter()
         .map(I24::inner)
         .collect();
-    assert_eq!(got, expected);
+    assert_eq!(played, expected);
 }
 
 #[test]

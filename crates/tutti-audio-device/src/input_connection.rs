@@ -267,7 +267,7 @@ impl<F: Float> DeviceStream for Input<F> {
         Self::is_waiting_for_user(self)
     }
 
-    fn ask_again(&self) -> Result<(), DeviceError> {
+    fn ask_to_play_again(&self) -> Result<(), DeviceError> {
         Self::play(self)
     }
 
