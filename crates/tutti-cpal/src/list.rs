@@ -45,6 +45,10 @@ const ALSA_DUPLICATES: [&str; 29] = [
     "vdownmix",
 ];
 
+/// The audio systems that are listed beside the default one, where they are built in. An app
+/// chooses one by choosing one of its devices.
+const OTHER_HOSTS: [&str; 2] = ["ASIO", "JACK"];
+
 /// PipeWire's names for whatever is the default.
 const PIPEWIRE_DEFAULTS: [&str; 3] = ["sink_default", "input_default", "output_default"];
 
@@ -55,8 +59,9 @@ impl Device {
     /// [`output`](Self::output). The default device is among them on some systems and not on
     /// others. Offer it as a choice of its own, which is [`default_output`](Self::default_output).
     ///
-    /// They are those of cpal's default audio system. With the features `jack` and `asio` there can
-    /// be others, whose devices come from cpal.
+    /// They are those of cpal's default audio system, and after them those of ASIO and JACK, with
+    /// the features `asio` and `jack`. JACK lists its devices only while its server runs, which
+    /// this does not start.
     ///
     /// This asks the system each time. It takes a few milliseconds, and can take much longer when a
     /// device does not answer, so do not call it on the thread that draws the user interface.
@@ -82,13 +87,13 @@ impl Device {
     /// }
     /// ```
     pub fn outputs() -> Result<Vec<Self>, DeviceError> {
-        let devices = cpal::default_host().output_devices();
-        let found = devices
-            .map_err(to_device_error)?
-            .filter_map(FoundDevice::new);
-        Ok(menu_devices(
-            found.filter(|found| !found.is_program()).collect(),
-        ))
+        list_hosts(|host| {
+            let devices = host.output_devices().map_err(to_device_error)?;
+            let found = devices.filter_map(FoundDevice::new);
+            Ok(menu_devices(
+                found.filter(|found| !found.is_program()).collect(),
+            ))
+        })
     }
 
     /// Lists the devices that record sound, to let the user choose one.
@@ -105,12 +110,12 @@ impl Device {
     ///
     /// Returns an error if the audio system does not answer.
     pub fn inputs() -> Result<Vec<Self>, DeviceError> {
-        let devices = cpal::default_host().input_devices();
-        let found = devices
-            .map_err(to_device_error)?
-            .filter_map(FoundDevice::new);
-        let microphones = found.filter(|found| !found.is_output_monitor());
-        Ok(menu_devices(microphones.collect()))
+        list_hosts(|host| {
+            let devices = host.input_devices().map_err(to_device_error)?;
+            let found = devices.filter_map(FoundDevice::new);
+            let microphones = found.filter(|found| !found.is_output_monitor());
+            Ok(menu_devices(microphones.collect()))
+        })
     }
 
     /// Finds the output device with an id that was saved, or returns `None` if it is not there now.
@@ -147,6 +152,30 @@ impl Device {
         let default = host.default_input_device();
         find_device(id, host.input_devices().ok()?.chain(default))
     }
+}
+
+/// Returns what `list` finds on the default audio system, and on those of [`OTHER_HOSTS`] that
+/// answer.
+fn list_hosts(
+    list: impl Fn(&cpal::Host) -> Result<Vec<Device>, DeviceError>,
+) -> Result<Vec<Device>, DeviceError> {
+    let default_host = cpal::default_host();
+    let mut devices = list(&default_host)?;
+    let others = cpal::available_hosts()
+        .into_iter()
+        .filter(|id| is_listed_beside(id.name(), default_host.id().name()));
+    for id in others {
+        // One that does not answer has no devices, and hides no others.
+        if let Ok(found) = cpal::host_from_id(id).map(|host| list(&host)) {
+            devices.extend(found.unwrap_or_default());
+        }
+    }
+    Ok(devices)
+}
+
+/// Returns whether `host` is listed beside the default one.
+fn is_listed_beside(host: &str, default_host: &str) -> bool {
+    host != default_host && OTHER_HOSTS.contains(&host)
 }
 
 /// Returns a new host that has the device `id`.
@@ -287,6 +316,15 @@ fn alsa_card_name(number: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asio_and_jack_are_listed_beside_the_default_system() {
+        assert!(is_listed_beside("JACK", "ALSA"));
+        assert!(is_listed_beside("ASIO", "WASAPI"));
+        // It is listed once, and the other sound systems hold the same cards again.
+        assert!(!is_listed_beside("JACK", "JACK"));
+        assert!(!is_listed_beside("ALSA", "PipeWire"));
+    }
 
     #[test]
     fn a_card_of_alsa_is_listed_once() {
