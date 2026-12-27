@@ -251,3 +251,59 @@ fn an_empty_list_of_channels_is_none() {
         none
     );
 }
+
+#[test]
+fn what_is_chosen_can_be_read() {
+    let id = DeviceId::new("speakers");
+    let config = ConnectionConfig::new()
+        .device(id.clone())
+        .without_fallback()
+        .buffer_size(Samples::new(64))
+        .channels([2, 3])
+        .latency_offset(Seconds::new(0.01))
+        .exact_sample_rate();
+    assert_eq!(config.device, Some(id));
+    assert!(!config.has_fallback);
+    assert_eq!(config.buffer_size, Some(Samples::new(64)));
+    assert_eq!(config.channels, Some(vec![2, 3]));
+    assert_eq!(config.latency_offset, Seconds::new(0.01));
+    assert!(config.is_sample_rate_exact);
+}
+
+#[test]
+fn an_offset_that_is_no_number_is_zero() {
+    let none = ConnectionConfig::new();
+    for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut set = ConnectionConfig::new();
+        set.latency_offset = Seconds::new(offset);
+        assert_eq!(set, none);
+        assert_eq!(set, set.clone());
+        assert_eq!(none.clone().latency_offset(Seconds::new(offset)), none);
+        #[cfg(feature = "serde")]
+        {
+            let saved = serde_json::to_string(&set).unwrap();
+            let read: ConnectionConfig = serde_json::from_str(&saved).unwrap();
+            assert_eq!(read.latency_offset, Seconds::new(0.0));
+        }
+    }
+    let mut other = ConnectionConfig::new();
+    other.latency_offset = Seconds::new(0.01);
+    assert_ne!(other, none);
+}
+
+#[test]
+fn an_empty_list_of_channels_that_is_set_is_none() {
+    let a = TestDevice::new("a");
+    let mut app = App::new(&[&a], ConnectionConfig::new());
+    app.run(SECOND);
+    let mut config = ConnectionConfig::new();
+    config.channels = Some(Vec::new());
+    assert_eq!(config, ConnectionConfig::new());
+    app.set_config(config.clone());
+    app.run(SECOND);
+    assert_eq!(a.open_count(), 1);
+    // It also opens with it.
+    let mut app = App::new(&[&a], config);
+    app.run(SECOND);
+    assert_eq!(app.running(), ("a".into(), false));
+}

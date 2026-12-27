@@ -333,7 +333,7 @@ fn choose_routing(
         routings.next()
     };
     routing.ok_or_else(|| {
-        let chosen = config.channels.as_ref();
+        let chosen = config.chosen_channels();
         ConnectionError::ChannelMismatch {
             device: chosen.map_or(stream_config.channels.channels(), |chosen| {
                 connection::to_channel_count(chosen)
