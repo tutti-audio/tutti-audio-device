@@ -5,6 +5,7 @@ use crate::{
     DeviceError, DeviceErrorKind, DeviceId, Event, OpenErrorKind, StallTimer, StopError,
     StreamConfig,
 };
+use core::ops::Range;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,9 +52,14 @@ const MAX_EVENTS: usize = 64;
 ///     .buffer_size(Samples::new(128));
 /// ```
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct ConnectionConfig {
+    pub(crate) device: Option<DeviceId>,
+    pub(crate) has_fallback: bool,
     pub(crate) buffer_size: Option<Samples>,
     pub(crate) channels: Option<Vec<u16>>,
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_offset"))]
     pub(crate) latency_offset: Seconds,
     pub(crate) is_sample_rate_exact: bool,
 }
@@ -63,11 +69,53 @@ impl ConnectionConfig {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            device: None,
+            has_fallback: true,
             buffer_size: None,
             channels: None,
             latency_offset: Seconds::new(0.0),
             is_sample_rate_exact: false,
         }
+    }
+
+    /// Sets the device to open, by its [id](crate::OutputDevice::output_id).
+    ///
+    /// While it is missing or does not open, the others play or record in the order of the search,
+    /// and the connection changes to it when it is back. Without it, the first one of the search
+    /// is taken.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_audio_device::{ConnectionConfig, DeviceId};
+    ///
+    /// # let saved = DeviceId::new("alsa:hw:CARD=Audio,DEV=0");
+    /// let config = ConnectionConfig::new().device(saved).without_fallback();
+    /// ```
+    #[must_use]
+    pub fn device(mut self, id: DeviceId) -> Self {
+        self.device = Some(id);
+        self
+    }
+
+    /// Opens no other device while the one of [`device`](Self::device) is missing or does not
+    /// open. Without a chosen device it changes nothing.
+    #[must_use]
+    pub const fn without_fallback(mut self) -> Self {
+        self.has_fallback = false;
+        self
+    }
+
+    /// Returns whether a device with `id` would be in place of the chosen one.
+    pub(crate) fn is_fallback(&self, id: Option<&DeviceId>) -> bool {
+        self.device.is_some() && self.device.as_ref() != id
+    }
+
+    /// Returns whether a stream that is open with this configuration serves `other` too.
+    fn is_same_stream(&self, other: &Self) -> bool {
+        self.buffer_size == other.buffer_size
+            && self.channels == other.channels
+            && self.is_sample_rate_exact == other.is_sample_rate_exact
     }
 
     /// Sets how many frames the device asks for at once, at the sample rate of the graph. Fewer
@@ -142,6 +190,15 @@ impl Default for ConnectionConfig {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// An offset that is not a number would differ from itself, and so always be a new one.
+#[cfg(feature = "serde")]
+fn deserialize_offset<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Seconds, D::Error> {
+    let offset = <Seconds as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(ConnectionConfig::new().latency_offset(offset).latency_offset)
 }
 
 /// Why a connection has no device.
@@ -247,6 +304,11 @@ pub enum ConnectionEvent {
     Opened(OpenDevice),
     /// The device that was opened runs.
     Running,
+    /// A web page plays no sound before the user has clicked on it or pressed a key. The device
+    /// waits for that, and [`Running`](Self::Running) follows.
+    WaitingForUser(OpenDevice),
+    /// The [devices](crate::OutputConnection::devices) are not those of the search before.
+    DevicesChanged,
     /// A better device did not open, so the one that is reported as opened next plays instead.
     NotOpened {
         /// Its name, to show to a user.
@@ -279,6 +341,38 @@ pub struct OpenDevice {
     ///
     /// If the sample rate is not the graph's, the sound is converted.
     pub config: StreamConfig,
+    /// Whether it is open in place of the one that [`ConnectionConfig::device`] chose.
+    pub is_fallback: bool,
+}
+
+/// A device that a search found.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ListedDevice {
+    /// Its id, if it has one. [`ConnectionConfig::device`] chooses it by that.
+    pub id: Option<DeviceId>,
+    /// Its name, to show to a user.
+    pub name: String,
+}
+
+/// Where a connection is, from [`OutputConnection::state`](crate::OutputConnection::state).
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a state is read now and then, and a box would be in the way of matching"
+)]
+pub enum ConnectionState {
+    /// No device runs yet: the first is being opened, or another after the last was closed for it.
+    Opening,
+    /// A web page waits for the user to click on it or press a key, then the device runs.
+    WaitingForUser(OpenDevice),
+    /// The device runs.
+    Running(OpenDevice),
+    /// There is no device, for this reason. The connection goes on looking for one.
+    Lost(ConnectionError),
+    /// The connection is over, for this reason. Make a new one.
+    Ended(ConnectionError),
 }
 
 /// What tells a device from the others.
@@ -335,6 +429,10 @@ pub(crate) trait DeviceStream: Send + Sized {
     fn fade_out(&self);
     fn is_silent(&self) -> bool;
     fn set_latency_offset(&mut self, offset: Seconds);
+    /// The frame of the stream that is heard now, if a clock reads it.
+    fn heard_frame(&self) -> u64 {
+        0
+    }
     /// The frame that `graph_end` goes on with, if a clock reads it.
     fn resume_frame(_graph_end: &Self::GraphEnd) -> u64 {
         0
@@ -373,13 +471,19 @@ pub(crate) struct FoundDevice<S: DeviceStream> {
 }
 
 /// The devices there are now, the best first.
-pub(crate) type FindDevicesFn<S> = Box<dyn FnMut() -> Vec<FoundDevice<S>> + Send>;
+/// It gets the id of the chosen device, to look it up if it is not listed.
+pub(crate) type FindDevicesFn<S> =
+    Box<dyn FnMut(Option<&DeviceId>) -> Vec<FoundDevice<S>> + Send>;
 
 /// The stream that is open, which clocks read too.
 pub(crate) struct SharedStream<S> {
     pub(crate) stream: Option<S>,
     /// The frame to go on with, while there is no stream.
     pub(crate) next_frame: u64,
+    /// The highest frame that a clock has said was heard.
+    pub(crate) heard: u64,
+    /// What a device that was lost did not play, until the next one is opened.
+    pub(crate) unheard: Option<Range<u64>>,
 }
 
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
@@ -391,7 +495,7 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     Some(stream)
 }
 
-enum ConnectionState<G> {
+enum Phase<G> {
     /// No device. There is always something to open one with.
     Closed(G),
     /// A device that does not run yet.
@@ -402,6 +506,8 @@ enum ConnectionState<G> {
         stall_timer: StallTimer,
         /// While the sound fades out before a change of the device, when to stop waiting for it.
         fade_deadline: Option<Instant>,
+        /// Whether it waits for the user, as far as that was reported.
+        is_waiting: bool,
     },
     /// What went through the devices is lost.
     Ended(StopError),
@@ -410,7 +516,7 @@ enum ConnectionState<G> {
 pub(crate) struct DeviceConnection<S: DeviceStream> {
     // The stream goes with the last clock, so it is taken out when this is dropped.
     shared_stream: Arc<Mutex<SharedStream<S>>>,
-    state: ConnectionState<S::GraphEnd>,
+    phase: Phase<S::GraphEnd>,
     config: ConnectionConfig,
     find_devices: FindDevicesFn<S>,
     pending_events: VecDeque<ConnectionEvent>,
@@ -422,6 +528,8 @@ pub(crate) struct DeviceConnection<S: DeviceStream> {
     /// What was reported last, if there has been no device since.
     reported_loss: Option<ConnectionError>,
     is_end_reported: bool,
+    /// What the last search found, or `None` before the first one.
+    listed_devices: Option<Vec<ListedDevice>>,
 }
 
 impl<S: DeviceStream> DeviceConnection<S> {
@@ -434,8 +542,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
             shared_stream: Arc::new(Mutex::new(SharedStream {
                 stream: None,
                 next_frame: S::resume_frame(&graph_end),
+                heard: 0,
+                unheard: None,
             })),
-            state: ConnectionState::Closed(graph_end),
+            phase: Phase::Closed(graph_end),
             config,
             find_devices,
             pending_events: VecDeque::new(),
@@ -444,6 +554,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             failed_devices: Vec::new(),
             reported_loss: None,
             is_end_reported: false,
+            listed_devices: None,
         }
     }
 
@@ -456,12 +567,32 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     pub(crate) const fn device(&self) -> Option<&OpenDevice> {
-        match &self.state {
-            ConnectionState::Opened(device) | ConnectionState::Running { device, .. } => {
+        match &self.phase {
+            Phase::Opened(device) | Phase::Running { device, .. } => {
                 Some(device)
             }
-            ConnectionState::Closed(_) | ConnectionState::Ended(_) => None,
+            Phase::Closed(_) | Phase::Ended(_) => None,
         }
+    }
+
+    pub(crate) fn state(&self) -> ConnectionState {
+        match &self.phase {
+            Phase::Running {
+                device,
+                is_waiting: true,
+                ..
+            } => ConnectionState::WaitingForUser(device.clone()),
+            Phase::Running { device, .. } => ConnectionState::Running(device.clone()),
+            Phase::Ended(error) => ConnectionState::Ended((*error).into()),
+            Phase::Closed(_) | Phase::Opened(_) => match &self.reported_loss {
+                Some(error) => ConnectionState::Lost(error.clone()),
+                None => ConnectionState::Opening,
+            },
+        }
+    }
+
+    pub(crate) fn devices(&self) -> &[ListedDevice] {
+        self.listed_devices.as_deref().unwrap_or_default()
     }
 
     pub(crate) fn is_waiting_for_user(&self) -> bool {
@@ -478,8 +609,18 @@ impl<S: DeviceStream> DeviceConnection<S> {
         if let Some(stream) = &mut self.shared_stream.lock().stream {
             stream.set_latency_offset(offset);
         }
-        // The offset is the only thing that needs no other stream.
-        if old_config.latency_offset(offset) != self.config {
+        let is_fallback_changed = self.config.has_fallback != old_config.has_fallback;
+        let is_device_changed = self.config.device != old_config.device;
+        // A chosen device that is open goes on, whatever may be taken instead of it.
+        let mut is_chosen_open = false;
+        if let Phase::Opened(device) | Phase::Running { device, .. } = &mut self.phase {
+            device.is_fallback = self.config.is_fallback(device.id.as_ref());
+            is_chosen_open = !device.is_fallback;
+        }
+        if !self.config.is_same_stream(&old_config)
+            || is_device_changed
+            || (is_fallback_changed && !is_chosen_open)
+        {
             self.reopen(now);
         }
     }
@@ -488,32 +629,32 @@ impl<S: DeviceStream> DeviceConnection<S> {
     pub(crate) fn reopen(&mut self, now: Instant) {
         self.failed_devices.clear();
         self.next_search = None;
-        match &self.state {
-            ConnectionState::Running { .. } => self.begin_fade_out(now),
-            ConnectionState::Opened(_) => self.close_device(),
-            ConnectionState::Closed(_) | ConnectionState::Ended(_) => {}
+        match &self.phase {
+            Phase::Running { .. } => self.begin_fade_out(now),
+            Phase::Opened(_) => self.close_device(),
+            Phase::Closed(_) | Phase::Ended(_) => {}
         }
     }
 
     pub(crate) fn poll(&mut self, now: Instant) -> Option<Instant> {
         if matches!(
-            self.state,
-            ConnectionState::Opened(_) | ConnectionState::Running { .. }
+            self.phase,
+            Phase::Opened(_) | Phase::Running { .. }
         ) {
             if let Some(error) = self.check_for_loss(now) {
                 self.handle_loss(error, now);
             } else if let Some(next) = self.advance_stream(now) {
                 return Some(next);
             }
-            if matches!(self.state, ConnectionState::Closed(_)) {
+            if matches!(self.phase, Phase::Closed(_)) {
                 // Opening the next one can take long, so what happened to this one is told first.
                 return Some(now);
             }
         }
-        if matches!(self.state, ConnectionState::Closed(_)) {
+        if matches!(self.phase, Phase::Closed(_)) {
             return Some(self.find_and_open(now));
         }
-        if let ConnectionState::Ended(error) = &self.state {
+        if let Phase::Ended(error) = &self.phase {
             if self.is_end_reported {
                 return None;
             }
@@ -528,12 +669,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
     /// Does the next thing with the stream that is open, and returns when to look again. Returns
     /// `None` if the stream was closed.
     fn advance_stream(&mut self, now: Instant) -> Option<Instant> {
-        match &self.state {
-            ConnectionState::Opened(_) => {
+        match &self.phase {
+            Phase::Opened(_) => {
                 self.start_device(now);
                 self.device().map(|_| now + FADE_INTERVAL)
             }
-            ConnectionState::Running {
+            Phase::Running {
                 fade_deadline: Some(fade_deadline),
                 ..
             } => {
@@ -549,7 +690,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 self.close_device();
                 None
             }
-            ConnectionState::Running { started_at, .. } => {
+            Phase::Running { started_at, .. } => {
                 if now.saturating_duration_since(*started_at) >= MAX_RETRY_DELAY {
                     self.clear_failures();
                 } else if self.has_responded() {
@@ -571,20 +712,20 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 let search_at = self.next_search.unwrap_or(now);
                 Some(search_at.min(now + CHECK_INTERVAL))
             }
-            ConnectionState::Closed(_) | ConnectionState::Ended(_) => None,
+            Phase::Closed(_) | Phase::Ended(_) => None,
         }
     }
 
     /// Starts the device that is open.
     fn start_device(&mut self, now: Instant) {
-        let ConnectionState::Opened(device) = &self.state else {
+        let Phase::Opened(device) = &self.phase else {
             return;
         };
         let device = device.clone();
         let stream = take_stream(&self.shared_stream);
         let Some(stream) = stream else {
             // A backend panicked while it started, and the stream went with it.
-            self.state = ConnectionState::Ended(StopError::NotReturned);
+            self.phase = Phase::Ended(StopError::NotReturned);
             return;
         };
         let play_result = stream.play();
@@ -600,27 +741,45 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 self.next_search = None;
             }
             Ok(()) => {
+                let is_waiting = self.is_waiting_for_user();
                 // With a long buffer it asks less often.
                 let buffer_duration = device.config.buffer_size.unwrap_or_default().get() as f64;
                 let buffer_duration = buffer_duration / device.config.sample_rate.get();
                 let buffer_duration =
                     Duration::try_from_secs_f64(buffer_duration).unwrap_or_default();
-                self.state = ConnectionState::Running {
+                self.phase = Phase::Running {
                     device,
                     started_at: now,
                     stall_timer: StallTimer::new(
                         STALL_TIMEOUT.max(buffer_duration.saturating_mul(2)),
                     ),
                     fade_deadline: None,
+                    is_waiting,
                 };
-                self.pending_events.push_back(ConnectionEvent::Running);
+                self.report_running();
             }
         }
     }
 
+    /// Says that the device runs, or that it waits for the user.
+    fn report_running(&mut self) {
+        let Phase::Running {
+            device, is_waiting, ..
+        } = &self.phase
+        else {
+            return;
+        };
+        let event = if *is_waiting {
+            ConnectionEvent::WaitingForUser(device.clone())
+        } else {
+            ConnectionEvent::Running
+        };
+        self.pending_events.push_back(event);
+    }
+
     /// Fades the sound out, to close the device after it.
     fn begin_fade_out(&mut self, now: Instant) {
-        if let ConnectionState::Running { fade_deadline, .. } = &mut self.state
+        if let Phase::Running { fade_deadline, .. } = &mut self.phase
             && fade_deadline.is_none()
         {
             *fade_deadline = Some(now + FADE_TIMEOUT);
@@ -632,15 +791,18 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Passes on what the device reported, and returns why it is gone, if it is.
     fn check_for_loss(&mut self, now: Instant) -> Option<ConnectionError> {
-        let shared_stream = self.shared_stream.lock();
+        let shared = Arc::clone(&self.shared_stream);
+        let shared_stream = shared.lock();
         let stream = shared_stream.stream.as_ref()?;
         let mut loss = None;
         let is_waiting_for_user = stream.is_waiting_for_user();
-        if let ConnectionState::Running {
+        let mut has_changed = false;
+        if let Phase::Running {
             stall_timer,
             fade_deadline,
+            is_waiting,
             ..
-        } = &mut self.state
+        } = &mut self.phase
         {
             if is_waiting_for_user {
                 // The timer starts at its first poll, after this.
@@ -650,6 +812,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
             } else if stall_timer.poll(stream.callback_count(), now) && fade_deadline.is_none() {
                 loss = Some(ConnectionError::Stalled);
             }
+            // Asking again may have been enough.
+            let waits_still = is_waiting_for_user && stream.is_waiting_for_user();
+            has_changed = *is_waiting != waits_still;
+            *is_waiting = waits_still;
         }
         // What it reported before it closed is still there to read.
         if stream.is_closed() {
@@ -667,12 +833,16 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 Event::Notice(_) => {}
             }
         }
+        drop(shared_stream);
+        if has_changed && loss.is_none() {
+            self.report_running();
+        }
         loss
     }
 
     /// Closes a device that is gone.
     fn handle_loss(&mut self, error: ConnectionError, now: Instant) {
-        if let ConnectionState::Running { started_at, .. } = &self.state
+        if let Phase::Running { started_at, .. } = &self.phase
             && now.saturating_duration_since(*started_at) >= MAX_RETRY_DELAY
         {
             self.clear_failures();
@@ -690,28 +860,40 @@ impl<S: DeviceStream> DeviceConnection<S> {
             }
         }
         self.next_search = None;
+        self.note_unheard();
         self.close_device();
         self.report_loss(error);
+    }
+
+    /// Notes what was on its way to the ear when the device was lost.
+    fn note_unheard(&self) {
+        let mut shared_stream = self.shared_stream.lock();
+        let Some(stream) = &shared_stream.stream else {
+            return;
+        };
+        let (heard, rendered) = (stream.heard_frame(), stream.next_frame());
+        let heard = heard.max(shared_stream.heard);
+        shared_stream.unheard = (heard < rendered).then(|| heard..rendered);
     }
 
     /// Closes the device, and keeps what it played or recorded with.
     fn close_device(&mut self) {
         let Some(stream) = take_stream(&self.shared_stream) else {
             // A backend panicked while it closed, and the stream went with it.
-            self.state = ConnectionState::Ended(StopError::NotReturned);
+            self.phase = Phase::Ended(StopError::NotReturned);
             return;
         };
         match stream.stop() {
             Ok(graph_end) => {
                 self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-                self.state = ConnectionState::Closed(graph_end);
+                self.phase = Phase::Closed(graph_end);
             }
-            Err(error) => self.state = ConnectionState::Ended(error),
+            Err(error) => self.phase = Phase::Ended(error),
         }
     }
 
     fn report_loss(&mut self, error: ConnectionError) {
-        let is_ended = matches!(self.state, ConnectionState::Ended(_));
+        let is_ended = matches!(self.phase, Phase::Ended(_));
         if !is_ended && self.reported_loss.as_ref() != Some(&error) {
             self.pending_events
                 .push_back(ConnectionEvent::Lost(error.clone()));
@@ -727,7 +909,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .stream
             .as_ref()
             .map(S::callback_count);
-        matches!(self.state, ConnectionState::Running { .. }) && callback_count > Some(0)
+        matches!(self.phase, Phase::Running { .. }) && callback_count > Some(0)
     }
 
     /// Notes that a device was lost after it worked.
@@ -789,15 +971,28 @@ impl<S: DeviceStream> DeviceConnection<S> {
     /// Returns the devices there are now. One that failed and is gone can be tried when it is back.
     fn list_devices(&mut self) -> Vec<(DeviceIdentity, OpenDeviceFn<S>)> {
         let mut devices: Vec<(DeviceIdentity, OpenDeviceFn<S>)> = Vec::new();
+        let chosen = self.config.device.as_ref();
+        let find_devices = &mut self.find_devices;
+        // A search that panics finds nothing. The panic's message says what it was.
+        let found = tutti_rt_panic::catch(|| find_devices(chosen));
         for FoundDevice {
             id,
             name,
             open_stream,
-        } in (self.find_devices)()
+        } in found.unwrap_or_default()
         {
             let same_named = devices.iter().filter(|(device, _)| device.name == name);
             let index = same_named.count();
             devices.push((DeviceIdentity { id, name, index }, open_stream));
+        }
+        self.note_listed(&devices);
+        if self.config.device.is_some() {
+            // The chosen one before the others, which are out without a fallback.
+            let chosen = self.config.device.as_ref();
+            devices.sort_by_key(|(device, _)| device.id.as_ref() != chosen);
+            if !self.config.has_fallback {
+                devices.retain(|(device, _)| device.id.as_ref() == chosen);
+            }
         }
         let current = self
             .current_device
@@ -813,6 +1008,25 @@ impl<S: DeviceStream> DeviceConnection<S> {
             });
         }
         devices
+    }
+
+    /// Keeps the list of the devices, and says when it has changed.
+    fn note_listed(&mut self, devices: &[(DeviceIdentity, OpenDeviceFn<S>)]) {
+        let mut listed: Vec<ListedDevice> = Vec::new();
+        for (device, _) in devices {
+            // A search may give one twice, as the default one and in the list.
+            let is_known = device.id.is_some() && listed.iter().any(|one| one.id == device.id);
+            if !is_known {
+                let DeviceIdentity { id, name, .. } = device.clone();
+                listed.push(ListedDevice { id, name });
+            }
+        }
+        let is_changed = self.listed_devices.as_ref().is_some_and(|old| *old != listed);
+        self.listed_devices = Some(listed);
+        let event = ConnectionEvent::DevicesChanged;
+        if is_changed && !self.pending_events.contains(&event) {
+            self.pending_events.push_back(event);
+        }
     }
 
     /// Returns `true` if there is a better device to try than the one that runs.
@@ -909,13 +1123,17 @@ impl<S: DeviceStream> DeviceConnection<S> {
         open_stream: OpenDeviceFn<S>,
         better_devices: &[DeviceIdentity],
     ) -> Result<(), ConnectionError> {
-        let ConnectionState::Closed(graph_end) = self.take_state() else {
+        let Phase::Closed(graph_end) = self.take_phase() else {
             unreachable!("a device is opened while there is none");
         };
         match open_stream(graph_end, &self.config) {
             Ok((mut stream, config)) => {
                 stream.set_latency_offset(self.config.latency_offset);
-                self.shared_stream.lock().stream = Some(stream);
+                {
+                    let mut shared_stream = self.shared_stream.lock();
+                    shared_stream.stream = Some(stream);
+                    shared_stream.unheard = None;
+                }
                 for failed in &mut self.failed_devices {
                     if let Some(error) = failed.unreported_error.take()
                         && better_devices
@@ -930,42 +1148,48 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 self.reported_loss = None;
                 self.current_device = Some(device.clone());
                 let DeviceIdentity { id, name, .. } = device;
-                let device = OpenDevice { name, id, config };
-                self.state = ConnectionState::Opened(device.clone());
+                let is_fallback = self.config.is_fallback(id.as_ref());
+                let device = OpenDevice {
+                    name,
+                    id,
+                    config,
+                    is_fallback,
+                };
+                self.phase = Phase::Opened(device.clone());
                 self.pending_events
                     .push_back(ConnectionEvent::Opened(device));
                 Ok(())
             }
             Err(failure) => {
                 let OpenFailure { error, graph_end } = *failure;
-                self.state = ConnectionState::Closed(graph_end);
+                self.phase = Phase::Closed(graph_end);
                 Err(error)
             }
         }
     }
 
-    fn take_state(&mut self) -> ConnectionState<S::GraphEnd> {
+    fn take_phase(&mut self) -> Phase<S::GraphEnd> {
         std::mem::replace(
-            &mut self.state,
-            ConnectionState::Ended(StopError::NotReturned),
+            &mut self.phase,
+            Phase::Ended(StopError::NotReturned),
         )
     }
 
     /// Fades the sound out, closes the device and returns what it played or recorded with.
     pub(crate) fn stop(mut self) -> Result<S::GraphEnd, StopError> {
         if let Some(stream) = take_stream(&self.shared_stream) {
-            if matches!(self.state, ConnectionState::Running { .. }) {
+            if matches!(self.phase, Phase::Running { .. }) {
                 stream.fade_out();
                 wait_until(|| stream.is_silent() || stream.is_closed());
             }
             let graph_end = stream.stop()?;
             self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-            self.state = ConnectionState::Closed(graph_end);
+            self.phase = Phase::Closed(graph_end);
         }
-        match self.take_state() {
-            ConnectionState::Closed(graph_end) => Ok(graph_end),
-            ConnectionState::Ended(error) => Err(error),
-            ConnectionState::Opened(_) | ConnectionState::Running { .. } => {
+        match self.take_phase() {
+            Phase::Closed(graph_end) => Ok(graph_end),
+            Phase::Ended(error) => Err(error),
+            Phase::Opened(_) | Phase::Running { .. } => {
                 Err(StopError::NotReturned)
             }
         }

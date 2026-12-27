@@ -153,6 +153,11 @@ impl OutputStatus {
         )
     }
 
+    /// The graph's sample rate, once a callback has said when its frames are heard.
+    pub(crate) fn sample_rate(&self) -> Option<SampleRate> {
+        Some(self.heard_frame?.rate)
+    }
+
     /// Returns when `frame` is heard at the speaker.
     ///
     /// The time is worked out from the newest callback that came with a playback time, at the

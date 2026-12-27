@@ -26,12 +26,14 @@ This plays on the first of `devices` that opens, and on the next one when it is 
 use std::thread;
 use tutti_audio_device::tutti_graph::Renderer;
 use tutti_audio_device::web_time::Instant;
-use tutti_audio_device::{ConnectionConfig, GraphOutput, OutputConnection, OutputDevice};
+use tutti_audio_device::{
+    ConnectionConfig, DeviceId, GraphOutput, OutputConnection, OutputDevice,
+};
 
 fn play<D: OutputDevice + 'static>(
     renderer: Renderer<f32>,
     speakers: GraphOutput,
-    devices: impl FnMut() -> Vec<D> + Send + 'static,
+    devices: impl FnMut(Option<&DeviceId>) -> Vec<D> + Send + 'static,
 ) {
     let config = ConnectionConfig::new();
     let mut connection = OutputConnection::new(renderer, [speakers], config, devices);

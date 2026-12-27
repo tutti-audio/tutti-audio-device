@@ -4,13 +4,14 @@ use crate::connection::{
     self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
 };
 use crate::{
-    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, Input, InputDevice,
-    InputStatus, OpenDevice, StopError,
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, DeviceError, DeviceId,
+    Event, Input, InputDevice, InputStatus, ListedDevice, OpenDevice, OutputClock, StopError,
 };
 use core::fmt;
 use std::sync::Arc;
-use tutti_graph::{Float, Frame, Seconds};
-use tutti_nodes_inlet::{InletPositions, InletWriter};
+use tutti_buffers::ChannelMap;
+use tutti_graph::{Float, Frame, SampleRate, Samples, Seconds};
+use tutti_nodes_inlet::{FollowReadings, FollowingInlet, InletPositions, InletWriter};
 use tutti_rt_lock::Mutex;
 use web_time::Instant;
 
@@ -36,11 +37,11 @@ use web_time::Instant;
 /// use std::thread;
 /// use tutti_audio_device::tutti_nodes_inlet::InletWriter;
 /// use tutti_audio_device::web_time::Instant;
-/// use tutti_audio_device::{ConnectionConfig, InputConnection, InputDevice};
+/// use tutti_audio_device::{ConnectionConfig, DeviceId, InputConnection, InputDevice};
 ///
 /// fn record<D: InputDevice + 'static>(
 ///     writer: InletWriter<f32>,
-///     devices: impl FnMut() -> Vec<D> + Send + 'static,
+///     devices: impl FnMut(Option<&DeviceId>) -> Vec<D> + Send + 'static,
 /// ) {
 ///     let mut connection = InputConnection::new(writer, ConnectionConfig::new(), devices);
 ///     while let Some(next) = connection.poll(Instant::now()) {
@@ -64,13 +65,13 @@ impl<F: Float + rubato::Sample> InputConnection<F> {
     pub fn new<D, I>(
         writer: InletWriter<F>,
         config: ConnectionConfig,
-        mut find_devices: impl FnMut() -> I + Send + 'static,
+        mut find_devices: impl FnMut(Option<&DeviceId>) -> I + Send + 'static,
     ) -> Self
     where
         D: InputDevice + 'static,
         I: IntoIterator<Item = D>,
     {
-        let find_devices = move || {
+        let find_devices = move |chosen: Option<&DeviceId>| {
             let to_found_device = |device: D| FoundDevice {
                 id: device.input_id(),
                 name: device.to_string(),
@@ -78,7 +79,10 @@ impl<F: Float + rubato::Sample> InputConnection<F> {
                     open_input(&device, writer, config)
                 }),
             };
-            find_devices().into_iter().map(to_found_device).collect()
+            find_devices(chosen)
+                .into_iter()
+                .map(to_found_device)
+                .collect()
         };
         Self {
             positions: writer.positions(),
@@ -115,6 +119,25 @@ impl<F: Float> InputConnection<F> {
     #[must_use]
     pub const fn device(&self) -> Option<&OpenDevice> {
         self.connection.device()
+    }
+
+    /// Returns where the connection is: opening, running, without a device or over.
+    ///
+    /// It changes in [`poll`](Self::poll), and in [`set_config`](Self::set_config) and
+    /// [`reopen`](Self::reopen) when they close a device.
+    #[must_use]
+    pub fn state(&self) -> ConnectionState {
+        self.connection.state()
+    }
+
+    /// Returns the devices that the last search found, in the order of the search.
+    ///
+    /// All of them, also those that the [`ConnectionConfig`] leaves out. A change after the first
+    /// search is reported as [`ConnectionEvent::DevicesChanged`]. The search runs at a
+    /// [`poll`](Self::poll), at least every two seconds.
+    #[must_use]
+    pub fn devices(&self) -> &[ListedDevice] {
+        self.connection.devices()
     }
 
     /// Returns a clock that says which frame was recorded when.
@@ -250,6 +273,78 @@ impl<F: Float> DeviceStream for Input<F> {
     }
 }
 
+/// The inlet of a graph that an [`InputConnection`] records into, with sizes that fit its
+/// configuration. It comes from [`ConnectionConfig::input_inlet`].
+#[non_exhaustive]
+pub struct InputInlet<F: Float + rubato::Sample> {
+    /// The node to add to the graph.
+    pub inlet: FollowingInlet<F>,
+    /// What to give [`InputConnection::new`].
+    pub writer: InletWriter<F>,
+    /// What the node counts.
+    pub readings: FollowReadings,
+    /// The configuration to give [`InputConnection::new`], with a buffer size.
+    pub config: ConnectionConfig,
+}
+
+impl<F: Float + rubato::Sample> fmt::Debug for InputInlet<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputInlet")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConnectionConfig {
+    /// Creates the inlet for an input with this configuration, in a graph that renders at most
+    /// `max_block` frames at once at `sample_rate`.
+    ///
+    /// The inlet is mono, or has as many channels as [`channels`](Self::channels) chooses. It
+    /// holds enough to ride out the difference between the two clocks and the bursts of the
+    /// device. Without a [buffer size](Self::buffer_size), the device is asked for `max_block`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tutti_audio_device::ConnectionConfig;
+    /// use tutti_audio_device::tutti_graph::{SampleRate, Samples};
+    ///
+    /// let parts = ConnectionConfig::new()
+    ///     .channels([2, 3])
+    ///     .input_inlet::<f32>(Samples::new(512), SampleRate::HZ_48000);
+    /// assert_eq!(parts.writer.map().channels().count(), 2);
+    /// ```
+    #[must_use]
+    pub fn input_inlet<F: Float + rubato::Sample>(
+        &self,
+        max_block: Samples,
+        sample_rate: SampleRate,
+    ) -> InputInlet<F> {
+        let buffer_size = self.buffer_size.unwrap_or(max_block);
+        // Twice what each side should move at once, for devices with larger buffers. No device
+        // has a second in a buffer, but saved settings can say anything.
+        let second = Seconds::new(1.0).to_samples_ceil(sample_rate);
+        let target = (buffer_size.min(second) + max_block) * 2;
+        let channels = match self.channels.as_deref().map(connection::to_channel_count) {
+            None => ChannelMap::MONO,
+            Some(count) if count.count() == 1 => ChannelMap::MONO,
+            Some(count) if count.count() == 2 => ChannelMap::STEREO,
+            Some(count) => ChannelMap::Discrete(count),
+        };
+        let (inlet, writer, readings) =
+            FollowingInlet::new(channels, target * 4, sample_rate, target);
+        InputInlet {
+            inlet,
+            writer,
+            readings,
+            config: self.clone().buffer_size(buffer_size),
+        }
+    }
+}
+
+/// How far apart, in seconds, the moments are at which [`InputClock::delay_behind`] looks.
+const DELAY_SEARCH_STEP: f64 = 0.01;
+
 /// What a clock reads, whatever the float of the graph.
 trait ReadInput: Send + Sync {
     fn status(&self) -> Option<InputStatus>;
@@ -318,6 +413,39 @@ impl InputClock {
     #[must_use]
     pub fn graph_frame_at(&self, at: Instant) -> Option<Frame> {
         self.status()?.graph_frame_at(at, self.positions.latest()?)
+    }
+
+    /// Returns how much later the inlet plays a moment than the speakers of `output` do, which is
+    /// how far a recording of it has to move back to line up with what was heard.
+    ///
+    /// It is measured on the newest moment that the inlet has played, within the last second.
+    /// Returns `None` until there is one, and if either clock has no device or no times. The
+    /// reasons of [`graph_frame_at`](Self::graph_frame_at) apply.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::tutti_graph::Frame;
+    /// use tutti_audio_device::{InputClock, OutputClock};
+    ///
+    /// /// Where a tap has what was sung while `start` was heard.
+    /// fn recorded_with(input: &InputClock, output: &OutputClock, start: Frame) -> Option<Frame> {
+    ///     Some(start + input.delay_behind(output)?)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn delay_behind(&self, output: &OutputClock) -> Option<Samples> {
+        let input = self.status()?;
+        let position = self.positions.latest()?;
+        let output = output.status()?;
+        let step = (output.sample_rate()?.get() * DELAY_SEARCH_STEP).round() as u64;
+        (0..100).find_map(|steps| {
+            let heard = Frame::new(output.rendered.get().checked_sub(step * steps)?);
+            let recorded = input.graph_frame_at(output.heard_at(heard)?, position)?;
+            // A frame that is not played yet is a guess.
+            let is_played = recorded < position.output;
+            is_played.then(|| recorded.checked_samples_since(heard))?
+        })
     }
 }
 

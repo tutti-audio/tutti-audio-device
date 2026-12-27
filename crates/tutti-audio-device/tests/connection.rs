@@ -15,7 +15,8 @@ use tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
     ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, DeviceErrorKind, DeviceId,
-    GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock, OutputConnection,
+    ConnectionState, GraphOutput, InputClock, InputConnection, OutputCallback, OutputClock,
+    OutputConnection,
     OutputDevice, Reporter, StopError, Stream, StreamConfig, TestDevice,
 };
 use tutti_rt_lock::Mutex;
@@ -61,7 +62,7 @@ fn start_app_with_outputs(
     let device_list: DeviceList = Arc::new(Mutex::new(devices.iter().copied().cloned().collect()));
     let search_count = Arc::new(Mutex::new(0));
     let (listed, counted) = (Arc::clone(&device_list), Arc::clone(&search_count));
-    let find_devices = move || {
+    let find_devices = move |_: Option<&DeviceId>| {
         *counted.lock() += 1;
         listed.lock().clone()
     };
@@ -88,6 +89,9 @@ impl TestApp {
                 events.push(match event {
                     ConnectionEvent::Opened(device) => format!("opened {}", device.name),
                     ConnectionEvent::Running => "running".into(),
+                    ConnectionEvent::WaitingForUser(device) => format!("waiting {}", device.name),
+                    // Tests of the list read it themselves.
+                    ConnectionEvent::DevicesChanged => continue,
                     ConnectionEvent::NotOpened { name, .. } => format!("not {name}"),
                     ConnectionEvent::Lost(error) => format!("lost: {error}"),
                     ConnectionEvent::Notice(error) => format!("notice: {error}"),
@@ -400,7 +404,7 @@ fn stop_gives_the_renderer_back() {
         renderer,
         [speakers],
         ConnectionConfig::new(),
-        Vec::<TestDevice>::new,
+        |_: Option<&DeviceId>| Vec::<TestDevice>::new(),
     );
     assert_eq!(next.clock().rendered(), rendered);
 
@@ -568,13 +572,18 @@ fn a_device_that_waits_for_the_user_is_not_given_up() {
     a.wait_for_user(true);
     let mut app = start_app(&[&a, &b], ConnectionConfig::new());
     assert!(!app.connection.is_waiting_for_user());
-    assert_eq!(app.run(ms(60_000), &[]), ["opened a", "running"]);
+    assert_eq!(app.run(ms(60_000), &[]), ["opened a", "waiting a"]);
     assert!(app.connection.is_waiting_for_user());
+    assert!(matches!(
+        app.connection.state(),
+        ConnectionState::WaitingForUser(device) if device.name == "a"
+    ));
 
     // The click. The next poll starts the sound.
     a.wait_for_user(false);
-    assert_eq!(app.run(ms(100), &[]), [""; 0]);
+    assert_eq!(app.run(ms(100), &[]), ["running"]);
     assert!(!app.connection.is_waiting_for_user());
+    assert!(matches!(app.connection.state(), ConnectionState::Running(_)));
     assert!(a.render(4).is_some());
 
     // From here on it can stall. It is opened once more, since it has worked.
@@ -1021,7 +1030,7 @@ fn connect_quirky(
         .unwrap();
     parts.graph.commit().unwrap();
     let speakers = GraphOutput::new(SPEAKERS, ChannelMap::STEREO);
-    let find_devices = move || devices.lock().clone();
+    let find_devices = move |_: Option<&DeviceId>| devices.lock().clone();
     let connection = OutputConnection::new(parts.renderer, [speakers], config, find_devices);
     (connection, parts.graph)
 }
@@ -1215,7 +1224,7 @@ fn connect_input(
 ) -> (InputConnection<f32>, impl Sized + use<>) {
     let (node, writer) = Inlet::<f32>::new(map, Samples::new(48_000), SampleRate::HZ_48000);
     let list: Vec<_> = devices.iter().copied().cloned().collect();
-    let find_devices = move || list.clone();
+    let find_devices = move |_: Option<&DeviceId>| list.clone();
     (InputConnection::new(writer, config, find_devices), node)
 }
 
@@ -1301,8 +1310,8 @@ impl Monitor {
         let microphones: Vec<_> = microphones.iter().copied().cloned().collect();
         let config = ConnectionConfig::new;
         let mut monitor = Self {
-            input: InputConnection::new(writer, config(), move || microphones.clone()),
-            output: OutputConnection::new(parts.renderer, outputs, config(), move || {
+            input: InputConnection::new(writer, config(), move |_| microphones.clone()),
+            output: OutputConnection::new(parts.renderer, outputs, config(), move |_| {
                 [found.clone()]
             }),
             speaker,

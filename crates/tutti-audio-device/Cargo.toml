@@ -15,8 +15,9 @@ categories = ["multimedia::audio"]
 workspace = true
 
 [features]
-# `Serialize` and `Deserialize` of `DeviceId`, to save it with the settings of an app.
-serde = ["dep:serde"]
+# `Serialize` and `Deserialize` of `DeviceId` and `ConnectionConfig`, to save the settings of an
+# app.
+serde = ["dep:serde", "tutti-units/serde"]
 # `TestDevice`, a device for the tests of programs and backends.
 test-device = []
 
@@ -62,6 +63,14 @@ required-features = ["test-device"]
 
 [[test]]
 name = "connection"
+required-features = ["test-device"]
+
+[[test]]
+name = "settings"
+required-features = ["test-device"]
+
+[[test]]
+name = "clock"
 required-features = ["test-device"]
 
 [package.metadata.docs.rs]

@@ -1,17 +1,18 @@
 //! A graph that plays on whichever device there is.
 
+use crate::clock::{OutputStream, ReadOutput, heard_now};
 use crate::connection::{
-    self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult, SharedStream,
+    self, DeviceConnection, DeviceStream, FoundDevice, OpenFailure, OpenResult,
 };
 use crate::{
-    ConnectionConfig, ConnectionError, ConnectionEvent, DeviceError, Event, OpenDevice, Output,
-    OutputDevice, OutputStatus, Routing, StopError, StreamConfig,
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, DeviceError, DeviceId,
+    Event, ListedDevice, OpenDevice, Output, OutputClock, OutputDevice, OutputStatus, Routing,
+    StopError, StreamConfig,
 };
 use core::fmt;
 use std::sync::Arc;
 use tutti_buffers::{ChannelCount, ChannelMap};
-use tutti_graph::{Float, Frame, NodeKey, Renderer, Samples, Seconds};
-use tutti_rt_lock::Mutex;
+use tutti_graph::{Float, NodeKey, Renderer, Seconds};
 use web_time::Instant;
 
 /// An output of a graph that an [`OutputConnection`] can play.
@@ -57,12 +58,14 @@ impl GraphOutput {
 /// use std::thread;
 /// use tutti_audio_device::tutti_graph::Renderer;
 /// use tutti_audio_device::web_time::Instant;
-/// use tutti_audio_device::{ConnectionConfig, GraphOutput, OutputConnection, OutputDevice};
+/// use tutti_audio_device::{
+///     ConnectionConfig, DeviceId, GraphOutput, OutputConnection, OutputDevice,
+/// };
 ///
 /// fn play<D: OutputDevice + 'static>(
 ///     renderer: Renderer<f32>,
 ///     speakers: GraphOutput,
-///     devices: impl FnMut() -> Vec<D> + Send + 'static,
+///     devices: impl FnMut(Option<&DeviceId>) -> Vec<D> + Send + 'static,
 /// ) {
 ///     let config = ConnectionConfig::new();
 ///     let mut connection = OutputConnection::new(renderer, [speakers], config, devices);
@@ -111,14 +114,14 @@ impl<F: Float + rubato::Sample> OutputConnection<F> {
         renderer: Renderer<F>,
         graph_outputs: impl IntoIterator<Item = GraphOutput>,
         config: ConnectionConfig,
-        mut find_devices: impl FnMut() -> I + Send + 'static,
+        mut find_devices: impl FnMut(Option<&DeviceId>) -> I + Send + 'static,
     ) -> Self
     where
         D: OutputDevice + 'static,
         I: IntoIterator<Item = D>,
     {
         let graph_outputs: Arc<[GraphOutput]> = graph_outputs.into_iter().collect();
-        let find_devices = move || {
+        let find_devices = move |chosen: Option<&DeviceId>| {
             let to_found_device = |device: D| {
                 let graph_outputs = Arc::clone(&graph_outputs);
                 FoundDevice {
@@ -129,7 +132,10 @@ impl<F: Float + rubato::Sample> OutputConnection<F> {
                     }),
                 }
             };
-            find_devices().into_iter().map(to_found_device).collect()
+            find_devices(chosen)
+                .into_iter()
+                .map(to_found_device)
+                .collect()
         };
         Self {
             connection: DeviceConnection::new(renderer, config, Box::new(find_devices)),
@@ -178,6 +184,25 @@ impl<F: Float> OutputConnection<F> {
         self.connection.device()
     }
 
+    /// Returns where the connection is: opening, running, without a device or over.
+    ///
+    /// It changes in [`poll`](Self::poll), and in [`set_config`](Self::set_config) and
+    /// [`reopen`](Self::reopen) when they close a device.
+    #[must_use]
+    pub fn state(&self) -> ConnectionState {
+        self.connection.state()
+    }
+
+    /// Returns the devices that the last search found, in the order of the search.
+    ///
+    /// All of them, also those that the [`ConnectionConfig`] leaves out. A change after the first
+    /// search is reported as [`ConnectionEvent::DevicesChanged`]. The search runs at a
+    /// [`poll`](Self::poll), at least every two seconds.
+    #[must_use]
+    pub fn devices(&self) -> &[ListedDevice] {
+        self.connection.devices()
+    }
+
     /// Returns `true` while the browser holds the sound back until the user clicks on the page or
     /// presses a key, so that the app can ask for it.
     ///
@@ -194,7 +219,7 @@ impl<F: Float> OutputConnection<F> {
     where
         F: 'static,
     {
-        OutputClock(Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadOutput>)
+        OutputClock::new(Arc::clone(self.connection.shared_stream()) as Arc<dyn ReadOutput>)
     }
 
     /// Changes the configuration, and opens the device again with it if it has to.
@@ -345,6 +370,10 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::set_latency_offset(self, offset);
     }
 
+    fn heard_frame(&self) -> u64 {
+        heard_now(&self.status())
+    }
+
     fn resume_frame(renderer: &Renderer<F>) -> u64 {
         renderer.frames_rendered()
     }
@@ -355,126 +384,13 @@ impl<F: Float> DeviceStream for Output<F> {
     }
 }
 
-/// What a clock reads, whatever the float of the graph.
-trait ReadOutput: Send + Sync {
-    /// The status of the device that is open, or the frame to go on with if there is none.
-    fn read_status(&self) -> Result<OutputStatus, u64>;
-}
-
-impl<F: Float> ReadOutput for Mutex<SharedStream<Output<F>>> {
-    fn read_status(&self) -> Result<OutputStatus, u64> {
-        let shared_stream = self.lock();
-        shared_stream
-            .stream
-            .as_ref()
-            .map(Output::status)
-            .ok_or(shared_stream.next_frame)
-    }
-}
-
-/// Says which frame of a graph is heard when, whichever device an [`OutputConnection`] plays on.
-///
-/// It comes from [`OutputConnection::clock`]. All clones are one clock. A clock can be read on any
-/// thread but the audio thread, and does not keep the device open.
-///
-/// The frames are the graph's, and the numbers go on from one device to the next. What they mean in
-/// a song, such as beats, is not its business.
-///
-/// # Examples
-///
-/// A lamp that goes on when a frame is heard, not when it is rendered:
-///
-/// ```no_run
-/// use tutti_audio_device::OutputClock;
-/// use tutti_audio_device::tutti_graph::Frame;
-///
-/// fn is_lamp_on(clock: &OutputClock, frame: Frame) -> bool {
-///     clock.heard() >= frame
-/// }
-/// ```
-#[derive(Clone)]
-pub struct OutputClock(Arc<dyn ReadOutput>);
-
-impl OutputClock {
-    /// Returns the counts and timings of the device that is open, or `None` if none is.
-    ///
-    /// The counts begin again with each device.
-    #[must_use]
-    pub fn status(&self) -> Option<OutputStatus> {
-        self.0.read_status().ok()
-    }
-
-    /// Returns the first frame that is not rendered yet.
-    #[must_use]
-    pub fn rendered(&self) -> Frame {
-        self.0
-            .read_status()
-            .map_or_else(Frame::new, |status| status.rendered)
-    }
-
-    /// Returns the frame that is heard now, for a cursor on the screen.
-    ///
-    /// It is never past [`rendered`](Self::rendered). It is that frame if no device is open, since
-    /// the sound goes on from there, and if the device does not say when frames are heard. Until
-    /// the first frame of a device is heard, it stays at that frame.
-    ///
-    /// It can go back. The clock of a device is not perfectly even, which makes a few frames. After
-    /// a pause in which the device asked for no sound, or a change of the latency offset, it can be
-    /// as much as the latency. For a cursor that never goes back, keep the highest reading.
-    #[must_use]
-    pub fn heard(&self) -> Frame {
-        let status = match self.0.read_status() {
-            Ok(status) => status,
-            Err(next_frame) => return Frame::new(next_frame),
-        };
-        if status.heard_at(status.rendered).is_none() {
-            return status.rendered;
-        }
-        // The first frame may still be on its way.
-        let heard = status.frame_at(Instant::now()).unwrap_or(Frame::ZERO);
-        heard.min(status.rendered)
-    }
-
-    /// Returns the first frame at which a change sent now can still take effect. See
-    /// [`OutputStatus::earliest_frame`].
-    ///
-    /// Without a device nothing is rendered in the meantime, so only `graph_latency` is added. The
-    /// frame is therefore a little earlier after a device was closed than before.
-    #[must_use]
-    pub fn earliest_frame(&self, graph_latency: Samples) -> Frame {
-        match self.0.read_status() {
-            Ok(status) => status.earliest_frame(graph_latency),
-            Err(frames) => Frame::new(frames.saturating_add(graph_latency.get() as u64)),
-        }
-    }
-
-    /// Returns when `frame` is heard, or `None` if no device says so. See
-    /// [`OutputStatus::heard_at`].
-    #[must_use]
-    pub fn heard_at(&self, frame: Frame) -> Option<Instant> {
-        self.status()?.heard_at(frame)
-    }
-
-    /// Returns the frame that is heard at `at`, or `None` if no device says so. See
-    /// [`OutputStatus::frame_at`].
-    #[must_use]
-    pub fn frame_at(&self, at: Instant) -> Option<Frame> {
-        self.status()?.frame_at(at)
-    }
-}
-
-impl fmt::Debug for OutputClock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OutputClock")
-            .field("rendered", &self.rendered())
-            .finish_non_exhaustive()
+impl<F: Float> OutputStream for Output<F> {
+    fn read_status(&self) -> OutputStatus {
+        self.status()
     }
 }
 
 const _: () = {
     const fn is_send<T: Send>() {}
-    const fn is_sync<T: Sync>() {}
     is_send::<OutputConnection<f32>>();
-    is_send::<OutputClock>();
-    is_sync::<OutputClock>();
 };

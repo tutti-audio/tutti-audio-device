@@ -90,6 +90,7 @@ compile_error!(
 
 #[cfg(not(target_arch = "wasm32"))]
 mod callback_state;
+mod clock;
 mod connection;
 mod device;
 mod error;
@@ -114,15 +115,18 @@ mod web_callback_state;
 #[cfg(target_arch = "wasm32")]
 use web_callback_state as callback_state;
 
-pub use connection::{ConnectionConfig, ConnectionError, ConnectionEvent, OpenDevice};
+pub use clock::{InputTiming, OutputClock, OutputTiming};
+pub use connection::{
+    ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, ListedDevice, OpenDevice,
+};
 pub use device::{InputDevice, OutputDevice, Stream, StreamConfig};
 pub use error::{DeviceError, DeviceErrorKind, OpenError, OpenErrorKind, StopError};
 pub use events::{Event, Reporter};
 pub use id::DeviceId;
 pub use input::{Input, InputCallback, InputTime};
-pub use input_connection::{InputClock, InputConnection};
+pub use input_connection::{InputClock, InputConnection, InputInlet};
 pub use output::{Output, OutputCallback, OutputTime};
-pub use output_connection::{GraphOutput, OutputClock, OutputConnection};
+pub use output_connection::{GraphOutput, OutputConnection};
 pub use routing::Routing;
 pub use silent::SilentDevice;
 pub use stall::StallTimer;
