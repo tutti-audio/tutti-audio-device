@@ -103,8 +103,9 @@ impl Device {
     /// * JACK and PipeWire's JACK get two new clients, which show in patch bays for a moment. JACK
     ///   lists its devices only while its server runs, which this does not start.
     ///
-    /// It needs no thread of its own: call it on the thread that polls the connection. The sound
-    /// goes on while it blocks, and what there is to do at the next poll is only done later.
+    /// It can take seconds, so call it on a thread of its own and hand the list over. An ASIO
+    /// device that a connection opens at that moment may fail to open, since only one driver is
+    /// loaded at a time.
     ///
     /// # Errors
     ///
@@ -160,7 +161,7 @@ impl Device {
     /// [`outputs`](Self::outputs). For ASIO and JACK it stops at the first device with the id, but
     /// costs what [`all_outputs`](Self::all_outputs) says: ASIO loads each driver before it, and
     /// JACK makes its clients. A connection asks for a chosen device less and less often while it
-    /// is missing.
+    /// is missing or does not open.
     ///
     /// # Examples
     ///
@@ -391,6 +392,12 @@ fn alsa_card_name(number: u32) -> Option<String> {
     let name = name.trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
+
+// The list is made on one thread and shown on another.
+const _: () = {
+    const fn is_send<T: Send>() {}
+    is_send::<Result<Vec<Device>, DeviceError>>();
+};
 
 #[cfg(test)]
 mod tests {
