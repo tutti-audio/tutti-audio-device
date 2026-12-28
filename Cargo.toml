@@ -32,7 +32,7 @@ tutti-audio-device = { path = "crates/tutti-audio-device", version = "0.1.0" }
 # The sibling repositories are git dependencies, pinned by revision, until they are on
 # crates.io. The crates of one repository share one revision.
 tutti-graph = { git = "https://github.com/tutti-audio/tutti-graph", rev = "7bacf418ee8003903a4b947e22ebd6bc5461c50e", version = "0.1.0" }
-tutti-nodes-inlet = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "2874cbbc59a29d30705218d3a9badd7def484ed0", version = "0.1.0" }
+tutti-nodes-inlet = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "e3986a43df2b09752edbb7110bc5d36011698f48", version = "0.1.0" }
 tutti-buffers = { git = "https://github.com/tutti-audio/tutti-buffers", rev = "e9aa52f9bdbfaab3c60170e042331b6b4c073609", version = "0.1.0", default-features = false }
 tutti-rt-lock = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c99620604a85db60f4042acb035b0eabaef97e", version = "0.1.0" }
 tutti-rt-panic = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c99620604a85db60f4042acb035b0eabaef97e", version = "0.1.0" }
@@ -40,12 +40,12 @@ tutti-rt-metrics = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c
 tutti-rt-notify = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c99620604a85db60f4042acb035b0eabaef97e", version = "0.1.0" }
 tutti-rt-scope = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c99620604a85db60f4042acb035b0eabaef97e", version = "0.1.0" }
 tutti-rt-seqlock = { git = "https://github.com/tutti-audio/tutti-rt", rev = "22c99620604a85db60f4042acb035b0eabaef97e", version = "0.1.0" }
-tutti-nodes-oscillator = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "2874cbbc59a29d30705218d3a9badd7def484ed0", version = "0.1.0" }
-tutti-nodes-gain = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "2874cbbc59a29d30705218d3a9badd7def484ed0", version = "0.1.0" }
+tutti-nodes-oscillator = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "e3986a43df2b09752edbb7110bc5d36011698f48", version = "0.1.0" }
+tutti-nodes-gain = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "e3986a43df2b09752edbb7110bc5d36011698f48", version = "0.1.0" }
 tutti-units = { git = "https://github.com/tutti-audio/tutti-units", rev = "904b8f5c8c208befd5711492754c29d9c914fc47", version = "0.1.0" }
-tutti-nodes-tap = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "2874cbbc59a29d30705218d3a9badd7def484ed0", version = "0.1.0" }
+tutti-nodes-tap = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "e3986a43df2b09752edbb7110bc5d36011698f48", version = "0.1.0" }
 tutti-wav = { git = "https://github.com/tutti-audio/tutti-audio-formats", rev = "8a96ac3495b0b9d70c04cc912e0e1df4fabeeb5d", version = "0.1.0" }
-tutti-nodes-metronome = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "2874cbbc59a29d30705218d3a9badd7def484ed0", version = "0.1.0" }
+tutti-nodes-metronome = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "e3986a43df2b09752edbb7110bc5d36011698f48", version = "0.1.0" }
 tutti-timeline = { git = "https://github.com/tutti-audio/tutti-timeline", rev = "5a68d6d635f950839d80832085108f2c35ddc09d", version = "0.1.0" }
 tutti-tempo = { git = "https://github.com/tutti-audio/tutti-units", rev = "904b8f5c8c208befd5711492754c29d9c914fc47", version = "0.1.0" }
 thiserror = "2"
