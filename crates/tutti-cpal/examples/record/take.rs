@@ -248,7 +248,7 @@ impl<W: Write + Seek> Recorder<W> {
                 Some(first) => *self.take.insert(TakePlacement {
                     first,
                     input_dropped: self.input.status().dropped_frames,
-                    inlet_lost: self.inlet.losses().lost,
+                    inlet_lost: self.inlet.losses().get() as u64,
                 }),
                 // Until its frame has been captured, the take is ahead of what the tap holds.
                 None if start <= self.punches.start + 2 * self.rate.get() as u64 => return Ok(()),
@@ -286,9 +286,9 @@ impl<W: Write + Seek> Recorder<W> {
         let report = Report {
             frames: self.written,
             holes: self.holes,
-            tap_lost: self.tap.losses().lost,
+            tap_lost: self.tap.losses().get() as u64,
             input_dropped: input.dropped_frames - take.input_dropped,
-            inlet_lost: self.inlet.losses().lost - take.inlet_lost,
+            inlet_lost: self.inlet.losses().get() as u64 - take.inlet_lost,
             dropouts: output.dropouts + input.dropouts,
             delay: take.first - self.punches.start,
         };

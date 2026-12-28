@@ -46,7 +46,7 @@ fn callbacks_of_1000_frames_each_way_never_run_the_inlet_dry() {
             heard = planes.plane(0).iter().fold(heard, |peak, s| peak.max(*s));
         });
     }
-    assert_eq!(inlet.losses().lost, 0);
+    assert_eq!(inlet.losses(), Samples::ZERO);
     // It did play: it was not waiting to start all along.
     assert!(heard > 0.04, "{heard}");
     drop(renderer);
