@@ -17,7 +17,7 @@ workspace = true
 [features]
 # `Serialize` and `Deserialize` of `DeviceId` and `ConnectionConfig`, to save the settings of an
 # app.
-serde = ["dep:serde", "tutti-units/serde"]
+serde = ["dep:serde", "tutti-buffers/serde", "tutti-nodes-inlet/serde", "tutti-units/serde"]
 # `TestDevice`, a device for the tests of programs and backends.
 test-device = []
 
@@ -49,7 +49,7 @@ bytemuck = { version = "1.16", features = ["derive"] }
 # The `Instant` of a status, which works on the web too.
 web-time = { workspace = true }
 # Behind the `serde` feature.
-serde = { version = "1.0.200", optional = true, features = ["derive"] }
+serde = { version = "1.0.230", optional = true, features = ["derive"] }
 # `SampleSpan`, the place of a recorded frame between two of the inlet.
 tutti-units = { workspace = true }
 
