@@ -149,6 +149,20 @@ impl<F: Float> InputConnection<F> {
         self.connection.devices()
     }
 
+    /// Returns how many recorded frames were lost, because the inlet had no room for them or its
+    /// node was gone.
+    ///
+    /// It counts frames of the inlet from all devices since the connection was made, and only
+    /// grows. [`InputStatus::dropped_frames`] has the count of the open device alone. The silence
+    /// that the inlet played because no sound had come is not in it.
+    #[must_use]
+    pub fn losses(&self) -> Samples {
+        let shared_stream = self.connection.shared_stream().lock();
+        let stream = shared_stream.stream.as_ref();
+        let dropped_frames = stream.map_or(0, DeviceStream::dropped_frames);
+        Samples::saturating_from(shared_stream.earlier_dropped_frames + dropped_frames)
+    }
+
     /// Returns a clock that says which frame was recorded when.
     #[must_use]
     pub fn clock(&self) -> InputClock
@@ -269,6 +283,10 @@ impl<F: Float> DeviceStream for Input<F> {
 
     fn ask_to_play_again(&self) -> Result<(), DeviceError> {
         Self::play(self)
+    }
+
+    fn dropped_frames(&self) -> u64 {
+        self.status().dropped_frames
     }
 
     // A recording that ends is not heard, so there is nothing to fade.

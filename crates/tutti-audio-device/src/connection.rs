@@ -562,6 +562,10 @@ pub(crate) trait DeviceStream: Send + Sized {
     fn next_frame(&self) -> u64 {
         0
     }
+    /// How many recorded frames were dropped since the stream was opened.
+    fn dropped_frames(&self) -> u64 {
+        0
+    }
 }
 
 /// Why a device did not open, and what was to be opened with it.
@@ -604,6 +608,8 @@ pub(crate) struct SharedStream<S> {
     pub(crate) highest_heard_frame: u64,
     /// How many streams there have been, to tell one from the next.
     pub(crate) stream_number: u64,
+    /// The frames that the streams before this one dropped.
+    pub(crate) earlier_dropped_frames: u64,
 }
 
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
@@ -612,6 +618,7 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     let mut shared_stream = shared_stream.lock();
     let stream = shared_stream.stream.take()?;
     shared_stream.next_frame = stream.next_frame();
+    shared_stream.earlier_dropped_frames += stream.dropped_frames();
     Some(stream)
 }
 
@@ -679,6 +686,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 next_frame: S::resume_frame(&graph_end),
                 highest_heard_frame: 0,
                 stream_number: 0,
+                earlier_dropped_frames: 0,
             })),
             phase: DevicePhase::Closed(graph_end),
             config,

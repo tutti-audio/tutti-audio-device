@@ -1274,6 +1274,30 @@ fn an_input_goes_to_the_next_device_and_the_inlet_counts_on() {
 }
 
 #[test]
+fn an_input_counts_the_lost_frames_of_all_its_devices() {
+    let (a, b) = (device("a"), device("b"));
+    let (mut connection, _node) =
+        connect_input(&[&a, &b], ChannelMap::MONO, ConnectionConfig::new());
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    assert_eq!(connection.losses(), Samples::ZERO);
+    // The inlet has room for 48,000 frames, and no graph plays them.
+    let frames = |count: usize| vec![0.5; count * 2];
+    a.record(&frames(48_000 + 300));
+    assert_eq!(connection.losses(), Samples::new(300));
+    a.unplug();
+    connection.poll(now).unwrap();
+    assert_eq!(connection.losses(), Samples::new(300));
+    connection.poll(now).unwrap();
+    connection.poll(now).unwrap();
+    assert_eq!(connection.device().unwrap().name, "b");
+    assert_eq!(connection.losses(), Samples::new(300));
+    b.record(&frames(20));
+    assert_eq!(connection.losses(), Samples::new(320));
+}
+
+#[test]
 fn an_input_records_the_channels_that_were_chosen() {
     let quad = ChannelMap::from(SoundSystem::Quad);
     let a = device("a").with_channels(quad);
