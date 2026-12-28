@@ -15,9 +15,9 @@ use tutti_audio_device::tutti_nodes_inlet::Inlet;
 use tutti_audio_device::web_time::Instant;
 use tutti_audio_device::{
     ConnectionConfig, ConnectionError, ConnectionEvent, ConnectionState, DeviceError,
-    DeviceErrorKind, DeviceId, GraphOutput, InputClock, InputConnection, OutputCallback,
-    OutputClock, OutputConnection, OutputDevice, Reporter, StopError, Stream, StreamConfig,
-    TestDevice,
+    DeviceErrorKind, DeviceId, GraphOutput, InputCallback, InputClock, InputConnection,
+    InputDevice, InputTime, OutputCallback, OutputClock, OutputConnection, OutputDevice, Reporter,
+    StopError, Stream, StreamConfig, TestDevice,
 };
 use tutti_rt_lock::Mutex;
 
@@ -1295,6 +1295,98 @@ fn an_input_counts_the_lost_frames_of_all_its_devices() {
     assert_eq!(connection.losses(), Samples::new(300));
     b.record(&frames(20));
     assert_eq!(connection.losses(), Samples::new(320));
+}
+
+/// Runs the callback of an open stream with this many frames.
+type RunCapture = Box<dyn FnMut(usize) + Send>;
+
+/// A microphone with one channel whose callback the test runs, also before the start and while the
+/// stream closes.
+#[derive(Clone, Default)]
+struct ManualMicrophone {
+    capture: Arc<Mutex<Option<RunCapture>>>,
+    /// How many frames it brings while its stream closes.
+    last_frames: usize,
+}
+
+impl ManualMicrophone {
+    fn record(&self, frames: usize) {
+        self.capture.lock().as_mut().expect("it is open")(frames);
+    }
+}
+
+impl fmt::Display for ManualMicrophone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("microphone")
+    }
+}
+
+impl InputDevice for ManualMicrophone {
+    fn input_config(&self, rate: Option<SampleRate>) -> Result<StreamConfig, DeviceError> {
+        device("microphone")
+            .with_channels(ChannelMap::MONO)
+            .input_config(rate)
+    }
+
+    fn open_input<F: Float>(
+        &self,
+        _: StreamConfig,
+        mut callback: InputCallback<F>,
+        _: Reporter,
+    ) -> Result<Box<dyn Stream>, DeviceError> {
+        *self.capture.lock() = Some(Box::new(move |frames| {
+            callback.capture(&vec![0.5_f32; frames], InputTime::default(), |sample| {
+                sample
+            });
+        }));
+        Ok(Box::new(ManualStream(self.clone())))
+    }
+}
+
+struct ManualStream(ManualMicrophone);
+
+impl Stream for ManualStream {
+    fn play(&self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+impl Drop for ManualStream {
+    fn drop(&mut self) {
+        self.0.record(self.0.last_frames);
+        drop(self.0.capture.lock().take());
+    }
+}
+
+#[test]
+fn an_input_counts_each_lost_frame_once() {
+    let microphone = ManualMicrophone {
+        last_frames: 100,
+        ..ManualMicrophone::default()
+    };
+    let (_node, writer) =
+        Inlet::<f32>::new(ChannelMap::MONO, Samples::new(48_000), SampleRate::HZ_48000);
+    let (found, config) = (microphone.clone(), ConnectionConfig::new());
+    let max_block = Samples::new(512);
+    let mut connection = InputConnection::new(writer, max_block, config, move |_| [found.clone()]);
+    let now = Instant::now();
+    connection.poll(now).unwrap();
+    microphone.record(48_300);
+    assert_eq!(connection.losses(), Samples::new(300), "before the start");
+    connection.poll(now).unwrap();
+    assert_eq!(connection.losses(), Samples::new(300), "after the start");
+    // The next poll closes the stream.
+    connection.reopen(now);
+    connection.poll(now).unwrap();
+    assert_eq!(connection.losses(), Samples::new(400), "after the end");
 }
 
 #[test]

@@ -261,8 +261,8 @@ impl<F: Float> DeviceStream for Input<F> {
         Self::play(self)
     }
 
-    fn stop(self) -> Result<InletWriter<F>, StopError> {
-        Self::stop(self)
+    fn stop(self) -> (Result<InletWriter<F>, StopError>, u64) {
+        self.stop_and_count()
     }
 
     fn is_closed(&self) -> bool {
