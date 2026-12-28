@@ -731,6 +731,11 @@ impl InputStatusWriter {
 }
 
 impl StatusReader<InputCounts> {
+    /// The number of frames dropped, which can be read after the end of the stream too.
+    pub(crate) fn dropped_frames(&self) -> u64 {
+        self.latest_counts().dropped_frames
+    }
+
     pub(crate) fn read(&self, stream_now: Duration, now: Instant) -> InputStatus {
         let counts = self.latest_counts();
         let captured = TimedFrame::new(

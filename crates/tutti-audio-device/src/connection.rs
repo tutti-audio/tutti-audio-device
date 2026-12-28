@@ -539,7 +539,8 @@ pub(crate) trait DeviceStream: Send + Sized {
     type GraphEnd;
 
     fn play(&self) -> Result<(), DeviceError>;
-    fn stop(self) -> Result<Self::GraphEnd, StopError>;
+    /// Closes the stream. Returns also how many recorded frames it has dropped until its end.
+    fn stop(self) -> (Result<Self::GraphEnd, StopError>, u64);
     fn is_closed(&self) -> bool;
     fn next_event(&self) -> Option<Event>;
     fn callback_count(&self) -> u64;
@@ -560,6 +561,10 @@ pub(crate) trait DeviceStream: Send + Sized {
     }
     /// The frame that the stream goes on with, if a clock reads it.
     fn next_frame(&self) -> u64 {
+        0
+    }
+    /// How many recorded frames the stream has dropped so far.
+    fn dropped_frames(&self) -> u64 {
         0
     }
 }
@@ -604,6 +609,8 @@ pub(crate) struct SharedStream<S> {
     pub(crate) highest_heard_frame: u64,
     /// How many streams there have been, to tell one from the next.
     pub(crate) stream_number: u64,
+    /// The frames that the streams before this one dropped.
+    pub(crate) earlier_dropped_frames: u64,
 }
 
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
@@ -679,6 +686,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 next_frame: S::resume_frame(&graph_end),
                 highest_heard_frame: 0,
                 stream_number: 0,
+                earlier_dropped_frames: 0,
             })),
             phase: DevicePhase::Closed(graph_end),
             config,
@@ -1094,9 +1102,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
         };
-        match stream.stop() {
+        let (stopped, dropped_frames) = stream.stop();
+        let mut shared_stream = self.shared_stream.lock();
+        shared_stream.earlier_dropped_frames += dropped_frames;
+        match stopped {
             Ok(graph_end) => {
-                self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
+                shared_stream.next_frame = S::resume_frame(&graph_end);
                 self.phase = DevicePhase::Closed(graph_end);
             }
             Err(error) => self.phase = DevicePhase::Ended(error),
@@ -1507,7 +1518,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 stream.fade_out();
                 wait_until(|| stream.is_silent() || stream.is_closed());
             }
-            let graph_end = stream.stop()?;
+            let (stopped, _) = stream.stop();
+            let graph_end = stopped?;
             self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
             self.phase = DevicePhase::Closed(graph_end);
         }

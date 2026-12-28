@@ -350,8 +350,8 @@ impl<F: Float> DeviceStream for Output<F> {
         Self::play(self)
     }
 
-    fn stop(self) -> Result<Renderer<F>, StopError> {
-        Self::stop(self)
+    fn stop(self) -> (Result<Renderer<F>, StopError>, u64) {
+        (Self::stop(self), 0)
     }
 
     fn is_closed(&self) -> bool {

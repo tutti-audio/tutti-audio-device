@@ -406,17 +406,25 @@ impl<F: Float> Input<F> {
     /// }
     /// ```
     pub fn stop(self) -> Result<InletWriter<F>, StopError> {
+        self.stop_and_count().0
+    }
+
+    /// Stops as [`stop`](Self::stop) does. Returns also how many frames were dropped in all, with
+    /// those of the callbacks that ran until the end.
+    pub(crate) fn stop_and_count(self) -> (Result<InletWriter<F>, StopError>, u64) {
         let Self {
             stream,
             mut state_sender,
+            status_reader,
             ..
         } = self;
         drop(stream);
-        let capture_state = state_sender.take_back().ok_or(StopError::NotReturned)?;
-        if capture_state.panic_catcher.has_panicked() {
-            return Err(StopError::Panicked);
-        }
-        Ok(capture_state.writer)
+        let stopped = match state_sender.take_back() {
+            None => Err(StopError::NotReturned),
+            Some(state) if state.panic_catcher.has_panicked() => Err(StopError::Panicked),
+            Some(state) => Ok(state.writer),
+        };
+        (stopped, status_reader.dropped_frames())
     }
 }
 
