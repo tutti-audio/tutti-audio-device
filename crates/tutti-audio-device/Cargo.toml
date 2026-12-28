@@ -17,7 +17,7 @@ workspace = true
 [features]
 # `Serialize` and `Deserialize` of `DeviceId` and `ConnectionConfig`, to save the settings of an
 # app.
-serde = ["dep:serde", "tutti-units/serde"]
+serde = ["dep:serde", "tutti-buffers/serde", "tutti-nodes-inlet/serde", "tutti-units/serde"]
 # `TestDevice`, a device for the tests of programs and backends.
 test-device = []
 
