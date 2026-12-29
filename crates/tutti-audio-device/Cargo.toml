@@ -29,7 +29,7 @@ tutti-nodes-inlet = { workspace = true }
 # The one conversion between sample formats.
 tutti-buffers = { workspace = true }
 # The conversion of the sample rate, the same as in tutti-nodes-inlet.
-rubato = { version = "5.1.1", default-features = false }
+rubato = { version = "5.2.0", default-features = false }
 # The `Error` derive.
 thiserror = { workspace = true }
 # Locks that catch a wait on the audio thread.
