@@ -514,6 +514,19 @@ impl DeviceIdentity {
     }
 }
 
+/// What is known against a device, which says when it is tried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Health {
+    /// It did not open, or was lost. It is not tried while another device runs that is worse.
+    Failed,
+    /// It opened but never asked for anything. That takes long to notice, so it is tried after the
+    /// others.
+    Unresponsive,
+    /// It was lost after it worked, and may be tried once while another device runs, which
+    /// interrupts that one: it can be back so soon that it was never missing in the list.
+    MayInterrupt,
+}
+
 /// A device that did not open or was lost, until it is gone or has run for long.
 struct FailedDevice {
     identity: DeviceIdentity,
@@ -523,12 +536,7 @@ struct FailedDevice {
     failure_count: u32,
     /// It is not tried earlier, also if there is no other.
     retry_at: Instant,
-    /// Whether it may be tried once while another device runs, which interrupts that one. It may if
-    /// it worked: it can be back so soon that it was never missing in the list.
-    can_interrupt: bool,
-    /// Whether it opened but never asked for anything. That takes long to notice, so it is tried
-    /// after the others.
-    is_unresponsive: bool,
+    health: Health,
     /// Why it did not open, if that is not reported yet.
     unreported_error: Option<ConnectionError>,
 }
@@ -901,8 +909,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     // It is back, so nothing has to be interrupted for it.
                     let current = self.current_device.clone();
                     if let Some(failed) = current.and_then(|device| self.find_failure(&device)) {
-                        failed.can_interrupt = false;
-                        failed.is_unresponsive = false;
+                        failed.health = Health::Failed;
                     }
                 }
                 if self.next_search_at.is_none_or(|time| time <= now) {
@@ -1063,8 +1070,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         } else {
             let failed = self.record_failure(device, now);
             if error == ConnectionError::Stalled {
-                failed.is_unresponsive = true;
-                failed.can_interrupt = false;
+                failed.health = Health::Unresponsive;
             }
         }
         self.next_search_at = None;
@@ -1149,7 +1155,11 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.record_failure(device, now)
         };
         failed.loss_count = loss_count.saturating_add(1);
-        failed.can_interrupt = failed.loss_count <= MAX_INTERRUPTING_LOSSES;
+        failed.health = if failed.loss_count <= MAX_INTERRUPTING_LOSSES {
+            Health::MayInterrupt
+        } else {
+            Health::Failed
+        };
     }
 
     /// Notes that a device did not open or did nothing, and returns what is known of it.
@@ -1174,8 +1184,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 loss_count: 0,
                 failure_count: 0,
                 retry_at: now,
-                can_interrupt: false,
-                is_unresponsive: false,
+                health: Health::Failed,
                 unreported_error: None,
             });
             self.failed_devices.len() - 1
@@ -1302,7 +1311,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
             .find(|failed| is_chosen(failed.identity.id.as_ref()));
         if is_looked_up {
             // One that is not to be tried now is not looked for all the time either.
-            if !is_found || failed.is_some_and(|failed| !failed.can_interrupt) {
+            if !is_found || failed.is_some_and(|failed| failed.health != Health::MayInterrupt) {
                 self.delay_lookup(now);
             }
             return None;
@@ -1385,8 +1394,10 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let mut better_devices = devices[..position.unwrap_or(0)].iter();
         better_devices.any(|(found, _)| match self.find_failure(found) {
             None => true,
-            Some(failed) if failed.retry_at <= now => {
-                std::mem::replace(&mut failed.can_interrupt, false)
+            Some(failed) if failed.retry_at <= now && failed.health == Health::MayInterrupt => {
+                // It interrupts once.
+                failed.health = Health::Failed;
+                true
             }
             Some(_) => false,
         })
@@ -1422,7 +1433,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         let mut devices: Vec<_> = devices.into_iter().enumerate().collect();
         devices.sort_by_key(|(_, (device, _))| {
             let failed = self.find_failure(device);
-            failed.is_some_and(|failed| failed.is_unresponsive)
+            failed.is_some_and(|failed| failed.health == Health::Unresponsive)
         });
         // The best device that did not open now, and the best one that was not tried.
         let mut best_error: Option<(usize, ConnectionError)> = None;

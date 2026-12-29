@@ -2203,3 +2203,43 @@ fn a_device_seen_before_the_chosen_one_was_found_is_new_again_after_it() {
     lookups.others.lock().push(new.clone());
     assert!(!lookups.run_to(134, &[&other]).is_empty());
 }
+
+/// `a` never asks for anything when it is first opened. Opened again, it works, and is lost
+/// before a poll has seen it work. It is opened again at once, as every device that is lost after
+/// it worked, and nothing changes after that.
+#[test]
+fn a_device_that_is_lost_right_after_it_came_to_work_is_opened_again_at_once() {
+    let (a, b) = (device("a"), device("b"));
+    let mut app = start_app(&[&a, &b], ConnectionConfig::new());
+    app.run(ms(10_000), &[&b]);
+    assert_eq!((app.device_name(), a.open_count()), (Some("b"), 1));
+
+    // `b` is unplugged, so `a` is opened again.
+    b.unplug();
+    app.set_devices(&[&a]);
+    for _ in 0..10 {
+        let _ = app.connection.poll(app.now);
+        if a.open_count() == 2 && matches!(app.connection.state(), ConnectionState::Running(_)) {
+            break;
+        }
+        app.now += ms(10);
+    }
+    assert_eq!((app.device_name(), a.open_count()), (Some("a"), 2));
+    // This time it asks for sound, and is lost before the next poll.
+    a.render(480).expect("it plays");
+    a.report_error(DeviceErrorKind::Invalidated);
+    b.plug_in();
+    app.set_devices(&[&a, &b]);
+    app.run(ms(40), &[&a, &b]);
+    assert_eq!(
+        (app.device_name(), a.open_count()),
+        (Some("a"), 3),
+        "`a` was tried after `b`, as if it never asked for anything"
+    );
+
+    let events = app.run(ms(10_000), &[&a, &b]);
+    assert_eq!(
+        (app.device_name(), a.open_count(), events),
+        (Some("a"), 3, Vec::new())
+    );
+}
