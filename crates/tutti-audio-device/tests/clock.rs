@@ -803,7 +803,7 @@ fn a_device_unplugged_while_a_stop_waits_leaves_its_last_frames_unheard() {
     let unplugs = {
         let a = a.clone();
         thread::spawn(move || {
-            // By now `stop` has most likely begun to fade. The result is the same if not.
+            // By now `stop` has most likely begun to fade.
             thread::sleep(Duration::from_millis(50));
             let _ = a.render(CALLBACK);
             a.unplug();
@@ -812,7 +812,10 @@ fn a_device_unplugged_while_a_stop_waits_leaves_its_last_frames_unheard() {
     };
     app.connection.stop().unwrap();
     unplugs.join().unwrap();
-    assert_eq!(clock.unheard_frames(), frame_range(19_440, 24_240));
+    // The last 100 ms, wherever the fade was. The clock goes on to their end.
+    let unheard = clock.unheard_frames();
+    assert_eq!(unheard.end, clock.heard());
+    assert_eq!(unheard.end.get() - unheard.start.get(), 4_800);
 }
 
 /// A callback that runs while the stream stops renders what nobody hears. Another thread renders
