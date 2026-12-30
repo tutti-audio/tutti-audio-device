@@ -619,6 +619,8 @@ pub(crate) struct SharedStream<S> {
     pub(crate) stream_number: u64,
     /// The frames that the streams before this one dropped.
     pub(crate) earlier_dropped_frames: u64,
+    /// The frames that the last stream taken away with sound on its way never played.
+    pub(crate) unheard_frames: Range<Frame>,
 }
 
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
@@ -627,6 +629,34 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     let mut shared_stream = shared_stream.lock();
     let stream = shared_stream.stream.take()?;
     shared_stream.next_frame = stream.next_frame();
+    Some(stream)
+}
+
+/// Why a stream is closed.
+#[derive(Clone, Copy, PartialEq)]
+enum CloseReason {
+    /// Its device is gone.
+    Lost,
+    /// The connection is done with it.
+    Done,
+}
+
+/// Takes the stream out to close it, and keeps what of its sound was never played.
+fn take_stream_to_close<S: DeviceStream>(
+    shared_stream: &Mutex<SharedStream<S>>,
+    reason: CloseReason,
+) -> Option<S> {
+    let stream = take_stream(shared_stream)?;
+    // A stream that is silent has played all it had: it faded out, and the end of that was heard.
+    // But silence is told by the time alone, which goes on for a device that is gone.
+    if reason == CloseReason::Lost || !stream.is_silent() {
+        let on_its_way = stream.unheard_frames();
+        let mut shared_stream = shared_stream.lock();
+        let end = Frame::new(shared_stream.next_frame);
+        if !on_its_way.is_empty() && on_its_way.start < end {
+            shared_stream.unheard_frames = on_its_way.start..end;
+        }
+    }
     Some(stream)
 }
 
@@ -693,6 +723,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 stream: None,
                 next_frame: S::resume_frame(&graph_end),
                 highest_heard_frame: 0,
+                unheard_frames: Frame::ZERO..Frame::ZERO,
                 stream_number: 0,
                 earlier_dropped_frames: 0,
             })),
@@ -809,7 +840,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         self.other_devices_seen = None;
         match &self.phase {
             DevicePhase::Running { .. } => self.begin_fade_out(now),
-            DevicePhase::Opened(_) => self.close_device(),
+            DevicePhase::Opened(_) => self.close_device(CloseReason::Done),
             DevicePhase::Closed(_) | DevicePhase::Ended(_) => {}
         }
     }
@@ -899,7 +930,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 if !is_silent && now < *fade_deadline {
                     return Some(now + FADE_CHECK_INTERVAL);
                 }
-                self.close_device();
+                self.close_device(CloseReason::Done);
                 None
             }
             DevicePhase::Running { started_at, .. } => {
@@ -946,7 +977,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 if let Some(device) = self.current_device.clone() {
                     self.record_failure(device, now);
                 }
-                self.close_device();
+                self.close_device(CloseReason::Done);
                 let unheard_frames = self.empty_unheard_range();
                 self.report_loss(error.into(), unheard_frames);
                 // For the next one.
@@ -1087,7 +1118,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         if has_worked {
             self.reset_lookup_delay();
         }
-        self.close_device();
+        self.close_device(CloseReason::Lost);
         if matches!(self.phase, DevicePhase::Ended(_)) {
             self.unheard_frames_at_end = Some(unheard_frames);
         } else {
@@ -1102,18 +1133,27 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     /// Closes the device, and keeps what it played or recorded with.
-    fn close_device(&mut self) {
-        let Some(stream) = take_stream(&self.shared_stream) else {
+    fn close_device(&mut self, reason: CloseReason) {
+        let Some(stream) = take_stream_to_close(&self.shared_stream, reason) else {
             // A backend panicked while it closed, and the stream went with it.
             self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
         };
+        let taken_at = Frame::new(self.shared_stream.lock().next_frame);
         let (stopped, dropped_frames) = stream.stop();
         let mut shared_stream = self.shared_stream.lock();
         shared_stream.earlier_dropped_frames += dropped_frames;
         match stopped {
             Ok(graph_end) => {
                 shared_stream.next_frame = S::resume_frame(&graph_end);
+                // A callback can still run while the stream stops. Nobody hears it either.
+                let stopped_at = Frame::new(shared_stream.next_frame);
+                if stopped_at > taken_at {
+                    let unheard = shared_stream.unheard_frames.clone();
+                    let goes_on = !unheard.is_empty() && unheard.end == taken_at;
+                    let start = if goes_on { unheard.start } else { taken_at };
+                    shared_stream.unheard_frames = start..stopped_at;
+                }
                 self.phase = DevicePhase::Closed(graph_end);
             }
             Err(error) => self.phase = DevicePhase::Ended(error),
@@ -1524,15 +1564,29 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Fades the sound out, closes the device and returns what it played or recorded with.
     pub(crate) fn stop(mut self) -> Result<S::GraphEnd, StopError> {
-        if let Some(stream) = take_stream(&self.shared_stream) {
-            if matches!(self.phase, DevicePhase::Running { .. }) {
+        if matches!(self.phase, DevicePhase::Running { .. }) {
+            // With the stream in its place: a clock goes on reading it while it fades, and what
+            // the fade plays is not counted as unheard.
+            let shared_stream = &self.shared_stream;
+            if let Some(stream) = &shared_stream.lock().stream {
                 stream.fade_out();
-                wait_until(|| stream.is_silent() || stream.is_closed());
             }
-            let (stopped, _) = stream.stop();
-            let graph_end = stopped?;
-            self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-            self.phase = DevicePhase::Closed(graph_end);
+            wait_until(|| {
+                let shared_stream = shared_stream.lock();
+                let stream = shared_stream.stream.as_ref();
+                stream.is_none_or(|stream| stream.is_silent() || stream.is_closed())
+            });
+        }
+        if matches!(
+            self.phase,
+            DevicePhase::Opened(_) | DevicePhase::Running { .. }
+        ) {
+            // It may have gone while it faded, or before that and unnoticed.
+            let reason = match self.check_for_loss(Instant::now()) {
+                Some(_) => CloseReason::Lost,
+                None => CloseReason::Done,
+            };
+            self.close_device(reason);
         }
         match self.take_phase() {
             DevicePhase::Closed(graph_end) => Ok(graph_end),
@@ -1569,6 +1623,6 @@ fn wait_until(condition: impl Fn() -> bool) {
 impl<S: DeviceStream> Drop for DeviceConnection<S> {
     fn drop(&mut self) {
         // Not left to a clock, which can live longer.
-        drop(take_stream(&self.shared_stream));
+        drop(take_stream_to_close(&self.shared_stream, CloseReason::Done));
     }
 }

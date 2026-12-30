@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 use tutti_audio_device::tutti_buffers::ChannelMap;
@@ -636,6 +637,217 @@ fn two_keys_keep_their_distance_when_lateness_is_uneven() {
         assert!(
             delay.abs_diff(longest) <= 48,
             "key {key}: {delay}, {longest}"
+        );
+    }
+}
+
+/// Takes every device away, so that the one that plays is faded out, and renders until it closes.
+fn fade_out_and_close(app: &mut App, device: &TestDevice) {
+    let clock = app.clock();
+    app.devices.lock().clear();
+    app.connection.reopen(app.now);
+    for _ in 0..30 {
+        let _ = device.render(CALLBACK);
+        app.poll(Duration::from_millis(20));
+        if clock.status().is_none() {
+            return;
+        }
+    }
+    panic!("the device stays open");
+}
+
+/// A device with 100 ms of latency that has rendered 24 000 frames: the last 4 800 are on their
+/// way.
+fn playing_device(name: &str) -> (TestDevice, App) {
+    let device = TestDevice::new(name).with_latency(Duration::from_millis(100));
+    let app = App::start(&[&device]);
+    render(&device, 50);
+    (device, app)
+}
+
+#[test]
+fn a_device_that_is_faded_out_has_played_everything() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    assert!(clock.unheard_frames().is_empty());
+    fade_out_and_close(&mut app, &a);
+    assert!(clock.unheard_frames().is_empty());
+    assert_eq!(clock.heard(), clock.rendered());
+}
+
+#[test]
+fn a_device_that_is_lost_leaves_what_the_event_says_unheard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    *app.devices.lock() = vec![TestDevice::new("b")];
+    a.unplug();
+    let events = app.poll(Duration::from_millis(100));
+    assert_eq!(unheard_frames(&events), frame_range(19_200, 24_000));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+    assert_eq!(clock.heard(), Frame::new(24_000));
+}
+
+#[test]
+fn a_device_that_hangs_while_it_fades_leaves_its_last_frames_unheard() {
+    let (_a, mut app) = playing_device("a");
+    let b = TestDevice::new("b").with_latency(Duration::from_millis(100));
+    let clock = app.clock();
+    *app.devices.lock() = vec![b];
+    app.connection.reopen(app.now);
+    // `a` asks for nothing any more, so the fade never ends.
+    let events = app.poll(Duration::from_secs(1));
+    let is_loss = |event: &ConnectionEvent| matches!(event, ConnectionEvent::Lost { .. });
+    assert!(!events.iter().any(is_loss), "{events:?}");
+    assert_eq!(clock.status().map(|status| status.callbacks), Some(0));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+    assert_eq!(clock.heard(), Frame::new(24_000));
+}
+
+#[test]
+fn a_connection_dropped_mid_sound_leaves_its_last_frames_unheard() {
+    let (_a, app) = playing_device("a");
+    let clock = app.clock();
+    drop(app);
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+}
+
+#[test]
+fn a_connection_stopped_while_its_device_goes_on_asking_has_played_everything() {
+    let (a, app) = playing_device("a");
+    let clock = app.clock();
+    let is_over = Arc::new(AtomicBool::new(false));
+    let callbacks = {
+        let (a, is_over) = (a.clone(), Arc::clone(&is_over));
+        thread::spawn(move || {
+            while !is_over.load(Ordering::Relaxed) {
+                let _ = a.render(CALLBACK);
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
+    app.connection.stop().unwrap();
+    is_over.store(true, Ordering::Relaxed);
+    callbacks.join().unwrap();
+    assert_eq!(clock.unheard_frames(), frame_range(0, 0));
+    assert_eq!(clock.heard(), clock.rendered());
+}
+
+/// A cursor on the screen reads what is heard by the clock, on which a device that asks for
+/// nothing seems to play on. That takes nothing from what was never played.
+#[test]
+fn a_clock_read_while_a_device_hangs_in_its_fade_does_not_shorten_what_was_not_heard() {
+    let (a, mut app) = playing_device("a");
+    let b = TestDevice::new("b").with_latency(Duration::from_millis(100));
+    let clock = app.clock();
+    *app.devices.lock() = vec![b];
+    app.connection.reopen(app.now);
+    a.advance(Duration::from_millis(200));
+    let heard = clock.heard();
+    assert_eq!(heard, Frame::new(24_000), "by the clock, all of it");
+    app.poll(Duration::from_secs(1));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+    assert_eq!(clock.heard(), heard, "it does not go back");
+}
+
+#[test]
+fn a_clock_read_before_a_loss_is_noticed_does_not_shorten_what_was_not_heard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    *app.devices.lock() = vec![TestDevice::new("b")];
+    a.unplug();
+    a.advance(Duration::from_millis(40));
+    let heard = clock.heard();
+    assert!(heard > Frame::new(19_200), "{heard:?}");
+    let events = app.poll(Duration::from_millis(100));
+    assert_eq!(unheard_frames(&events), frame_range(19_200, 24_000));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+}
+
+#[test]
+fn a_device_faded_out_later_does_not_clear_what_was_not_heard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    a.unplug();
+    app.devices.lock().clear();
+    app.poll(Duration::from_millis(100));
+    let b = TestDevice::new("b").with_latency(Duration::from_millis(100));
+    *app.devices.lock() = vec![b.clone()];
+    app.poll(Duration::from_secs(5));
+    render(&b, 50);
+    fade_out_and_close(&mut app, &b);
+    assert!(clock.rendered() > Frame::new(48_000));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+}
+
+/// The device has rendered the whole fade, but its latency has not passed when it is unplugged.
+/// Noticed late, the time alone says that the fade was heard.
+#[test]
+fn a_device_lost_before_its_fade_was_heard_leaves_the_end_of_it_unheard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    *app.devices.lock() = vec![TestDevice::new("b")];
+    app.connection.reopen(app.now);
+    // The whole 5 ms of the fade.
+    let _ = a.render(CALLBACK);
+    a.unplug();
+    a.advance(Duration::from_millis(200));
+    let events = app.poll(Duration::from_millis(10));
+    assert_eq!(unheard_frames(&events), frame_range(19_440, 24_240));
+    assert_eq!(clock.unheard_frames(), frame_range(19_440, 24_240));
+}
+
+#[test]
+fn a_device_unplugged_while_a_stop_waits_leaves_its_last_frames_unheard() {
+    let (a, app) = playing_device("a");
+    let clock = app.clock();
+    let unplugs = {
+        let a = a.clone();
+        thread::spawn(move || {
+            // By now `stop` has most likely begun to fade.
+            thread::sleep(Duration::from_millis(50));
+            let _ = a.render(CALLBACK);
+            a.unplug();
+            a.advance(Duration::from_millis(200));
+        })
+    };
+    app.connection.stop().unwrap();
+    unplugs.join().unwrap();
+    // The last 100 ms, wherever the fade was. The clock goes on to their end.
+    let unheard = clock.unheard_frames();
+    assert_eq!(unheard.end, clock.heard());
+    assert_eq!(unheard.end.get() - unheard.start.get(), 4_800);
+}
+
+/// A callback that runs while the stream stops renders what nobody hears. Another thread renders
+/// without a pause, and the close is tried often enough to meet it.
+#[test]
+fn what_is_rendered_while_a_device_closes_is_unheard_too() {
+    for attempt in 0..300 {
+        let device = TestDevice::new("a").with_latency(Duration::from_millis(100));
+        let mut app = App::start(&[&device]);
+        render(&device, 10);
+        let clock = app.clock();
+        app.devices.lock().clear();
+        let is_over = Arc::new(AtomicBool::new(false));
+        let callbacks = {
+            let (device, is_over) = (device.clone(), Arc::clone(&is_over));
+            thread::spawn(move || {
+                while !is_over.load(Ordering::Relaxed) {
+                    let _ = device.render(CALLBACK);
+                }
+            })
+        };
+        thread::yield_now();
+        device.unplug();
+        for _ in 0..4 {
+            app.poll(Duration::from_millis(500));
+        }
+        is_over.store(true, Ordering::Relaxed);
+        callbacks.join().unwrap();
+        assert_eq!(
+            clock.unheard_frames().end,
+            clock.rendered(),
+            "attempt {attempt}"
         );
     }
 }
