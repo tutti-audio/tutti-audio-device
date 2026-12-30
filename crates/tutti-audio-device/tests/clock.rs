@@ -779,6 +779,42 @@ fn a_device_faded_out_later_does_not_clear_what_was_not_heard() {
     assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
 }
 
+/// The device has rendered the whole fade, but its latency has not passed when it is unplugged.
+/// Noticed late, the time alone says that the fade was heard.
+#[test]
+fn a_device_lost_before_its_fade_was_heard_leaves_the_end_of_it_unheard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    *app.devices.lock() = vec![TestDevice::new("b")];
+    app.connection.reopen(app.now);
+    // The whole 5 ms of the fade.
+    let _ = a.render(CALLBACK);
+    a.unplug();
+    a.advance(Duration::from_millis(200));
+    let events = app.poll(Duration::from_millis(10));
+    assert_eq!(unheard_frames(&events), frame_range(19_440, 24_240));
+    assert_eq!(clock.unheard_frames(), frame_range(19_440, 24_240));
+}
+
+#[test]
+fn a_device_unplugged_while_a_stop_waits_leaves_its_last_frames_unheard() {
+    let (a, app) = playing_device("a");
+    let clock = app.clock();
+    let unplugs = {
+        let a = a.clone();
+        thread::spawn(move || {
+            // By now `stop` has most likely begun to fade. The result is the same if not.
+            thread::sleep(Duration::from_millis(50));
+            let _ = a.render(CALLBACK);
+            a.unplug();
+            a.advance(Duration::from_millis(200));
+        })
+    };
+    app.connection.stop().unwrap();
+    unplugs.join().unwrap();
+    assert_eq!(clock.unheard_frames(), frame_range(19_440, 24_240));
+}
+
 /// A callback that runs while the stream stops renders what nobody hears. Another thread renders
 /// without a pause, and the close is tried often enough to meet it.
 #[test]

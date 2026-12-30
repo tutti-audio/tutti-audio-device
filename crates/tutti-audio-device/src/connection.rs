@@ -632,11 +632,24 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     Some(stream)
 }
 
+/// Why a stream is closed.
+#[derive(Clone, Copy, PartialEq)]
+enum CloseReason {
+    /// Its device is gone.
+    Lost,
+    /// The connection is done with it.
+    Done,
+}
+
 /// Takes the stream out to close it, and keeps what of its sound was never played.
-fn take_stream_to_close<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Option<S> {
+fn take_stream_to_close<S: DeviceStream>(
+    shared_stream: &Mutex<SharedStream<S>>,
+    reason: CloseReason,
+) -> Option<S> {
     let stream = take_stream(shared_stream)?;
     // A stream that is silent has played all it had: it faded out, and the end of that was heard.
-    if !stream.is_silent() {
+    // But silence is told by the time alone, which goes on for a device that is gone.
+    if reason == CloseReason::Lost || !stream.is_silent() {
         let on_its_way = stream.unheard_frames();
         let mut shared_stream = shared_stream.lock();
         let end = Frame::new(shared_stream.next_frame);
@@ -827,7 +840,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         self.other_devices_seen = None;
         match &self.phase {
             DevicePhase::Running { .. } => self.begin_fade_out(now),
-            DevicePhase::Opened(_) => self.close_device(),
+            DevicePhase::Opened(_) => self.close_device(CloseReason::Done),
             DevicePhase::Closed(_) | DevicePhase::Ended(_) => {}
         }
     }
@@ -917,7 +930,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 if !is_silent && now < *fade_deadline {
                     return Some(now + FADE_CHECK_INTERVAL);
                 }
-                self.close_device();
+                self.close_device(CloseReason::Done);
                 None
             }
             DevicePhase::Running { started_at, .. } => {
@@ -964,7 +977,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 if let Some(device) = self.current_device.clone() {
                     self.record_failure(device, now);
                 }
-                self.close_device();
+                self.close_device(CloseReason::Done);
                 let unheard_frames = self.empty_unheard_range();
                 self.report_loss(error.into(), unheard_frames);
                 // For the next one.
@@ -1105,7 +1118,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
         if has_worked {
             self.reset_lookup_delay();
         }
-        self.close_device();
+        self.close_device(CloseReason::Lost);
         if matches!(self.phase, DevicePhase::Ended(_)) {
             self.unheard_frames_at_end = Some(unheard_frames);
         } else {
@@ -1120,8 +1133,8 @@ impl<S: DeviceStream> DeviceConnection<S> {
     }
 
     /// Closes the device, and keeps what it played or recorded with.
-    fn close_device(&mut self) {
-        let Some(stream) = take_stream_to_close(&self.shared_stream) else {
+    fn close_device(&mut self, reason: CloseReason) {
+        let Some(stream) = take_stream_to_close(&self.shared_stream, reason) else {
             // A backend panicked while it closed, and the stream went with it.
             self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
@@ -1568,7 +1581,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.phase,
             DevicePhase::Opened(_) | DevicePhase::Running { .. }
         ) {
-            self.close_device();
+            // It may have gone while it faded, or before that and unnoticed.
+            let reason = match self.check_for_loss(Instant::now()) {
+                Some(_) => CloseReason::Lost,
+                None => CloseReason::Done,
+            };
+            self.close_device(reason);
         }
         match self.take_phase() {
             DevicePhase::Closed(graph_end) => Ok(graph_end),
@@ -1605,6 +1623,6 @@ fn wait_until(condition: impl Fn() -> bool) {
 impl<S: DeviceStream> Drop for DeviceConnection<S> {
     fn drop(&mut self) {
         // Not left to a clock, which can live longer.
-        drop(take_stream_to_close(&self.shared_stream));
+        drop(take_stream_to_close(&self.shared_stream, CloseReason::Done));
     }
 }
