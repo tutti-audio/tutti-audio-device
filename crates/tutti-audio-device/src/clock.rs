@@ -152,8 +152,12 @@ impl OutputClock {
     /// gone, to tell whether a frame was in fact heard.
     ///
     /// A device goes with sound on its way when it is lost, when it stops answering while it fades
-    /// out, and when the connection is stopped or dropped without a fade. A device that is faded
-    /// out to the end has played everything.
+    /// out, and when the connection is dropped, which does not fade. A device that is faded out to
+    /// the end, also by [`stop`](crate::OutputConnection::stop), has played everything.
+    ///
+    /// The range can take in frames that [`heard`](Self::heard) has already returned. That one
+    /// goes by the clock, on which a device that hangs or is gone seems to play on, and it never
+    /// goes back.
     ///
     /// Only the last such device counts: the next one replaces the range. A device that states no
     /// latency is taken to have nothing on its way.

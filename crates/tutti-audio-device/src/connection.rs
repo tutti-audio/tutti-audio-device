@@ -629,15 +629,20 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     let mut shared_stream = shared_stream.lock();
     let stream = shared_stream.stream.take()?;
     shared_stream.next_frame = stream.next_frame();
-    // Set under the lock that lets `heard` go on to `next_frame`, so that no clock sees the one
-    // without the other. What a clock has already called heard is left out: `heard` never goes back.
-    let on_its_way = stream.unheard_frames();
-    let start = on_its_way
-        .start
-        .max(Frame::new(shared_stream.highest_heard_frame));
-    let end = Frame::new(shared_stream.next_frame);
-    if !on_its_way.is_empty() && start < end {
-        shared_stream.unheard_frames = start..end;
+    Some(stream)
+}
+
+/// Takes the stream out to close it, and keeps what of its sound was never played.
+fn take_stream_to_close<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Option<S> {
+    let stream = take_stream(shared_stream)?;
+    // A stream that is silent has played all it had: it faded out, and the end of that was heard.
+    if !stream.is_silent() {
+        let on_its_way = stream.unheard_frames();
+        let mut shared_stream = shared_stream.lock();
+        let end = Frame::new(shared_stream.next_frame);
+        if !on_its_way.is_empty() && on_its_way.start < end {
+            shared_stream.unheard_frames = on_its_way.start..end;
+        }
     }
     Some(stream)
 }
@@ -912,12 +917,6 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 if !is_silent && now < *fade_deadline {
                     return Some(now + FADE_CHECK_INTERVAL);
                 }
-                // Silent means that the last of the fade was heard, and nothing comes after it.
-                if is_silent {
-                    let mut shared_stream = self.shared_stream.lock();
-                    let end = shared_stream.stream.as_ref().map_or(0, S::next_frame);
-                    shared_stream.highest_heard_frame = shared_stream.highest_heard_frame.max(end);
-                }
                 self.close_device();
                 None
             }
@@ -1122,7 +1121,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Closes the device, and keeps what it played or recorded with.
     fn close_device(&mut self) {
-        let Some(stream) = take_stream(&self.shared_stream) else {
+        let Some(stream) = take_stream_to_close(&self.shared_stream) else {
             // A backend panicked while it closed, and the stream went with it.
             self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
@@ -1552,15 +1551,24 @@ impl<S: DeviceStream> DeviceConnection<S> {
 
     /// Fades the sound out, closes the device and returns what it played or recorded with.
     pub(crate) fn stop(mut self) -> Result<S::GraphEnd, StopError> {
-        if let Some(stream) = take_stream(&self.shared_stream) {
-            if matches!(self.phase, DevicePhase::Running { .. }) {
+        if matches!(self.phase, DevicePhase::Running { .. }) {
+            // With the stream in its place: a clock goes on reading it while it fades, and what
+            // the fade plays is not counted as unheard.
+            let shared_stream = &self.shared_stream;
+            if let Some(stream) = &shared_stream.lock().stream {
                 stream.fade_out();
-                wait_until(|| stream.is_silent() || stream.is_closed());
             }
-            let (stopped, _) = stream.stop();
-            let graph_end = stopped?;
-            self.shared_stream.lock().next_frame = S::resume_frame(&graph_end);
-            self.phase = DevicePhase::Closed(graph_end);
+            wait_until(|| {
+                let shared_stream = shared_stream.lock();
+                let stream = shared_stream.stream.as_ref();
+                stream.is_none_or(|stream| stream.is_silent() || stream.is_closed())
+            });
+        }
+        if matches!(
+            self.phase,
+            DevicePhase::Opened(_) | DevicePhase::Running { .. }
+        ) {
+            self.close_device();
         }
         match self.take_phase() {
             DevicePhase::Closed(graph_end) => Ok(graph_end),
@@ -1597,6 +1605,6 @@ fn wait_until(condition: impl Fn() -> bool) {
 impl<S: DeviceStream> Drop for DeviceConnection<S> {
     fn drop(&mut self) {
         // Not left to a clock, which can live longer.
-        drop(take_stream(&self.shared_stream));
+        drop(take_stream_to_close(&self.shared_stream));
     }
 }

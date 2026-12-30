@@ -704,10 +704,62 @@ fn a_device_that_hangs_while_it_fades_leaves_its_last_frames_unheard() {
 }
 
 #[test]
-fn a_connection_stopped_without_a_fade_leaves_its_last_frames_unheard() {
+fn a_connection_dropped_mid_sound_leaves_its_last_frames_unheard() {
     let (_a, app) = playing_device("a");
     let clock = app.clock();
+    drop(app);
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+}
+
+#[test]
+fn a_connection_stopped_while_its_device_goes_on_asking_has_played_everything() {
+    let (a, app) = playing_device("a");
+    let clock = app.clock();
+    let is_over = Arc::new(AtomicBool::new(false));
+    let callbacks = {
+        let (a, is_over) = (a.clone(), Arc::clone(&is_over));
+        thread::spawn(move || {
+            while !is_over.load(Ordering::Relaxed) {
+                let _ = a.render(CALLBACK);
+                thread::sleep(Duration::from_millis(1));
+            }
+        })
+    };
     app.connection.stop().unwrap();
+    is_over.store(true, Ordering::Relaxed);
+    callbacks.join().unwrap();
+    assert_eq!(clock.unheard_frames(), frame_range(0, 0));
+    assert_eq!(clock.heard(), clock.rendered());
+}
+
+/// A cursor on the screen reads what is heard by the clock, on which a device that asks for
+/// nothing seems to play on. That takes nothing from what was never played.
+#[test]
+fn a_clock_read_while_a_device_hangs_in_its_fade_does_not_shorten_what_was_not_heard() {
+    let (a, mut app) = playing_device("a");
+    let b = TestDevice::new("b").with_latency(Duration::from_millis(100));
+    let clock = app.clock();
+    *app.devices.lock() = vec![b];
+    app.connection.reopen(app.now);
+    a.advance(Duration::from_millis(200));
+    let heard = clock.heard();
+    assert_eq!(heard, Frame::new(24_000), "by the clock, all of it");
+    app.poll(Duration::from_secs(1));
+    assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
+    assert_eq!(clock.heard(), heard, "it does not go back");
+}
+
+#[test]
+fn a_clock_read_before_a_loss_is_noticed_does_not_shorten_what_was_not_heard() {
+    let (a, mut app) = playing_device("a");
+    let clock = app.clock();
+    *app.devices.lock() = vec![TestDevice::new("b")];
+    a.unplug();
+    a.advance(Duration::from_millis(40));
+    let heard = clock.heard();
+    assert!(heard > Frame::new(19_200), "{heard:?}");
+    let events = app.poll(Duration::from_millis(100));
+    assert_eq!(unheard_frames(&events), frame_range(19_200, 24_000));
     assert_eq!(clock.unheard_frames(), frame_range(19_200, 24_000));
 }
 
