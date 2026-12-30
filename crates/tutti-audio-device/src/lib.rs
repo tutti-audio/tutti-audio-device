@@ -64,9 +64,10 @@
 //! **To line something up with what is heard**, take the [`OutputClock`] of a connection. Its
 //! [`heard`](OutputClock::heard) frame is for a cursor on the screen, an [`InputTiming`] places a
 //! key or a message on the graph, an [`OutputTiming`] says when to send one, and
-//! [`InputClock::delay_behind`] how far to move a recording back. For one open device, without a
-//! connection, there are [`OutputStatus::heard_at`], [`OutputStatus::frame_at`] and
-//! [`OutputStatus::earliest_frame`].
+//! [`InputClock::delay_behind`] how far to move a recording back.
+//! [`unheard_frames`](OutputClock::unheard_frames) says what was rendered and never played. For one
+//! open device, without a connection, there are [`OutputStatus::heard_at`],
+//! [`OutputStatus::frame_at`] and [`OutputStatus::earliest_frame`].
 //!
 //! **To run without a sound card**, open a [`SilentDevice`]. For the tests of your program there is
 //! `TestDevice`, behind the `test-device` feature.

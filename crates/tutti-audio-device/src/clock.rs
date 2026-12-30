@@ -3,6 +3,7 @@
 use crate::OutputStatus;
 use crate::connection::SharedStream;
 use core::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 use tutti_graph::{Frame, Samples, Seconds};
@@ -24,6 +25,8 @@ pub(crate) trait ReadOutput: Send + Sync {
     fn read_status(&self) -> Result<OutputStatus, u64>;
     /// The frame heard now, which never goes back.
     fn read_heard(&self) -> u64;
+    /// The frames that the last stream taken away with sound on its way never played.
+    fn read_unheard_frames(&self) -> Range<Frame>;
     /// The status of the device that is open, and the number of its stream.
     fn read_stream(&self) -> Option<(u64, OutputStatus)>;
 }
@@ -39,6 +42,10 @@ where
             .as_ref()
             .map(S::read_status)
             .ok_or(shared_stream.next_frame)
+    }
+
+    fn read_unheard_frames(&self) -> Range<Frame> {
+        self.lock().unheard_frames.clone()
     }
 
     fn read_heard(&self) -> u64 {
@@ -131,11 +138,42 @@ impl OutputClock {
     /// the sound goes on from there, and if the device does not say when frames are heard. Until
     /// the first frame of the first device is heard, it is that frame.
     ///
-    /// After a device is lost, some frames before it were never heard: see
-    /// [`ConnectionEvent::Lost`](crate::ConnectionEvent::Lost).
+    /// It goes past frames that were never heard once their device is gone: see
+    /// [`unheard_frames`](Self::unheard_frames).
     #[must_use]
     pub fn heard(&self) -> Frame {
         Frame::new(self.0.read_heard())
+    }
+
+    /// Returns the frames that were rendered and never played, because a device went with sound
+    /// on its way. It is empty if none has.
+    ///
+    /// Use it with [`heard`](Self::heard), which goes on past these frames once their device is
+    /// gone, to tell whether a frame was in fact heard.
+    ///
+    /// A device goes with sound on its way when it is lost, when it stops answering while it fades
+    /// out, and when the connection is stopped or dropped without a fade. A device that is faded
+    /// out to the end has played everything.
+    ///
+    /// Only the last such device counts: the next one replaces the range. A device that states no
+    /// latency is taken to have nothing on its way.
+    ///
+    /// # Examples
+    ///
+    /// Tell whether a change on `frame` reached the speakers. Ask what is heard first, then what
+    /// was not:
+    ///
+    /// ```no_run
+    /// use tutti_audio_device::OutputClock;
+    /// use tutti_audio_device::tutti_graph::Frame;
+    ///
+    /// fn was_heard(clock: &OutputClock, frame: Frame) -> bool {
+    ///     frame < clock.heard() && !clock.unheard_frames().contains(&frame)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn unheard_frames(&self) -> Range<Frame> {
+        self.0.read_unheard_frames()
     }
 
     /// Returns the first frame at which a change sent now can still take effect. See

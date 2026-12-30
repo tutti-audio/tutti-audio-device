@@ -619,6 +619,8 @@ pub(crate) struct SharedStream<S> {
     pub(crate) stream_number: u64,
     /// The frames that the streams before this one dropped.
     pub(crate) earlier_dropped_frames: u64,
+    /// The frames that the last stream taken away with sound on its way never played.
+    pub(crate) unheard_frames: Range<Frame>,
 }
 
 /// Takes the stream out, to do what can take long without the lock: a clock would wait. It reads
@@ -627,6 +629,16 @@ fn take_stream<S: DeviceStream>(shared_stream: &Mutex<SharedStream<S>>) -> Optio
     let mut shared_stream = shared_stream.lock();
     let stream = shared_stream.stream.take()?;
     shared_stream.next_frame = stream.next_frame();
+    // Set under the lock that lets `heard` go on to `next_frame`, so that no clock sees the one
+    // without the other. What a clock has already called heard is left out: `heard` never goes back.
+    let on_its_way = stream.unheard_frames();
+    let start = on_its_way
+        .start
+        .max(Frame::new(shared_stream.highest_heard_frame));
+    let end = Frame::new(shared_stream.next_frame);
+    if !on_its_way.is_empty() && start < end {
+        shared_stream.unheard_frames = start..end;
+    }
     Some(stream)
 }
 
@@ -693,6 +705,7 @@ impl<S: DeviceStream> DeviceConnection<S> {
                 stream: None,
                 next_frame: S::resume_frame(&graph_end),
                 highest_heard_frame: 0,
+                unheard_frames: Frame::ZERO..Frame::ZERO,
                 stream_number: 0,
                 earlier_dropped_frames: 0,
             })),
@@ -898,6 +911,12 @@ impl<S: DeviceStream> DeviceConnection<S> {
                     .is_none_or(S::is_silent);
                 if !is_silent && now < *fade_deadline {
                     return Some(now + FADE_CHECK_INTERVAL);
+                }
+                // Silent means that the last of the fade was heard, and nothing comes after it.
+                if is_silent {
+                    let mut shared_stream = self.shared_stream.lock();
+                    let end = shared_stream.stream.as_ref().map_or(0, S::next_frame);
+                    shared_stream.highest_heard_frame = shared_stream.highest_heard_frame.max(end);
                 }
                 self.close_device();
                 None
@@ -1108,12 +1127,21 @@ impl<S: DeviceStream> DeviceConnection<S> {
             self.phase = DevicePhase::Ended(StopError::NotReturned);
             return;
         };
+        let taken_at = Frame::new(self.shared_stream.lock().next_frame);
         let (stopped, dropped_frames) = stream.stop();
         let mut shared_stream = self.shared_stream.lock();
         shared_stream.earlier_dropped_frames += dropped_frames;
         match stopped {
             Ok(graph_end) => {
                 shared_stream.next_frame = S::resume_frame(&graph_end);
+                // A callback can still run while the stream stops. Nobody hears it either.
+                let stopped_at = Frame::new(shared_stream.next_frame);
+                if stopped_at > taken_at {
+                    let unheard = shared_stream.unheard_frames.clone();
+                    let goes_on = !unheard.is_empty() && unheard.end == taken_at;
+                    let start = if goes_on { unheard.start } else { taken_at };
+                    shared_stream.unheard_frames = start..stopped_at;
+                }
                 self.phase = DevicePhase::Closed(graph_end);
             }
             Err(error) => self.phase = DevicePhase::Ended(error),
