@@ -26,7 +26,7 @@ and with another one the types do not match.
 ```toml
 [dependencies]
 tutti-cpal = { git = "https://github.com/tutti-audio/tutti-audio-device" }
-tutti-nodes-oscillator = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "a9dbabef0c6f9f3fa756a06bca6d4c33c70247c9" }
+tutti-nodes-oscillator = { git = "https://github.com/tutti-audio/tutti-nodes", rev = "c6d000f9cd72955ecde27f3c09a005d1c8650c2c" }
 tutti-units = { git = "https://github.com/tutti-audio/tutti-units", rev = "24ba525b9a434a57e5b8e8b2bfd4e7b78acabacd" }
 ```
 
